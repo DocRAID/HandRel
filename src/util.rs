@@ -3,16 +3,16 @@ use log::info;
 use sha2::{Digest, Sha256};
 use ssh2::Session;
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::{fs, io, thread};
 
-pub fn calculate_hash(path: &PathBuf) -> io::Result<String> {
-    let mut file = fs::File::open(path)?;
+pub fn calculate_hash(path: &Path) -> io::Result<String> {
+    let file = fs::File::open(path)?;
+    let mut reader = io::BufReader::with_capacity(64 * 1024, file);
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher)?;
-    let result = hasher.finalize();
-    Ok(format!("{:x}", result))
+    io::copy(&mut reader, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 //ssh 관련

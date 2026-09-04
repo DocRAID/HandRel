@@ -74,7 +74,6 @@ fn main() -> io::Result<()> {
 
     match cli.command {
         Commands::Backup { source, targets } => {
-            //todo: 설정값 적용
             let source = match source {
                 Some(source) => source,
                 _ => {
@@ -88,9 +87,10 @@ fn main() -> io::Result<()> {
                 exit(0);
             }
             if targets.len() == 1 {
-                warn!("Warning: 대상 디렉토리는 2개 이상을 권고합니다.");
+                info!("Tip: 대상 디렉토리는 2개 이상을 권장합니다.");
             }
-            perform_backup(source, targets)?;
+            let thread_limit = config.as_ref().and_then(|c| c.system.applier_thread);
+            perform_backup(source, targets, thread_limit)?;
         }
         Commands::Restore {
             backup_path,

@@ -12,4 +12,4 @@ target_password = ""
 target_working_dir = ""
 
 [system]
-applier_thread = 1
+applier_thread = 3
