@@ -1,13 +1,13 @@
 use crate::util::calculate_hash;
 use chrono::Local;
+use log::Level::Error;
 use log::{error, info, trace, warn};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
+use std::time::Instant;
 use std::{fs, io};
 use walkdir::WalkDir;
-use std::time::Instant;
-use log::Level::Error;
 
 const BACKUP_JOB_BATCH: usize = 32;
 
@@ -53,16 +53,14 @@ pub fn perform_backup(
         for _ in 0..pool_size {
             let tx = tx.clone();
             let jobs = &jobs;
-            s.spawn(move || {
-                loop {
-                    let batch = take_jobs(jobs, BACKUP_JOB_BATCH);
-                    if batch.is_empty() {
-                        break;
-                    }
-                    for job in batch {
-                        if tx.send(backup_prepared_file(job, targets_ref)).is_err() {
-                            return;
-                        }
+            s.spawn(move || loop {
+                let batch = take_jobs(jobs, BACKUP_JOB_BATCH);
+                if batch.is_empty() {
+                    break;
+                }
+                for job in batch {
+                    if tx.send(backup_prepared_file(job, targets_ref)).is_err() {
+                        return;
                     }
                 }
             });
@@ -156,18 +154,18 @@ fn take_jobs(jobs: &Mutex<Vec<FileJob>>, n: usize) -> Vec<FileJob> {
     batch
 }
 
-fn backup_prepared_file(
-    job: FileJob,
-    targets: &[PathBuf],
-) -> io::Result<(PathBuf, String)> {
-    let hash = calculate_hash(&job.path).map_err(|err| {
-        io::Error::new(err.kind(), format!("hash {}: {err}", job.path.display()))
-    })?;
+fn backup_prepared_file(job: FileJob, targets: &[PathBuf]) -> io::Result<(PathBuf, String)> {
+    let hash = calculate_hash(&job.path)
+        .map_err(|err| io::Error::new(err.kind(), format!("hash {}: {err}", job.path.display())))?;
     for target in targets {
         let dest = target.join(&job.rel_path);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|err| {
-                error!("directory create error {} -> {}: {err}", job.path.display(), dest.display());
+                error!(
+                    "directory create error {} -> {}: {err}",
+                    job.path.display(),
+                    dest.display()
+                );
                 io::Error::new(
                     err.kind(),
                     format!("create dir {}: {err}", parent.display()),
@@ -175,7 +173,11 @@ fn backup_prepared_file(
             })?;
         }
         fs::copy(&job.path, &dest).map_err(|err| {
-            error!("file copy error {} -> {}: {err}", job.path.display(), dest.display());
+            error!(
+                "file copy error {} -> {}: {err}",
+                job.path.display(),
+                dest.display()
+            );
             io::Error::new(
                 err.kind(),
                 format!("{} -> {}: {err}", job.path.display(), dest.display()),
@@ -202,14 +204,12 @@ fn backup_one_file(
 }
 
 fn relative_to(path: &Path, root: &Path) -> io::Result<PathBuf> {
-    path.strip_prefix(root)
-        .map(|p| p.to_owned())
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("path {:?} is not under {:?}", path, root),
-            )
-        })
+    path.strip_prefix(root).map(|p| p.to_owned()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path {:?} is not under {:?}", path, root),
+        )
+    })
 }
 
 pub fn perform_restore(backup_path: PathBuf, restore_to: PathBuf) -> io::Result<()> {

@@ -7,7 +7,7 @@ mod util;
 use crate::configure::{get_config, Config};
 use crate::local_recovery::{perform_backup, perform_restore};
 use crate::logging::log_init;
-use crate::remote_sync::{remote_sync, FileAction};
+use crate::remote_sync::remote_sync;
 use chrono::{Datelike, Local, Timelike};
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
@@ -49,20 +49,25 @@ enum Commands {
         #[arg(short, long)]
         restore_to: PathBuf,
     },
-    /// 원격지와 실시간 백업을 수행합니다.
+    /// 원격지와 실시간 백업을 수행합니다. (config.toml)
     Sync,
 }
 
 fn main() -> io::Result<()> {
     let cli = Cli::parse();
     let _log_handle = log_init(r"log/fileDRust.log".parse().unwrap());
-    trace!("=============== [ Start at : {}-{}-{} {}:{}:{} ] ================",
-        Local::now().year(), Local::now().month(), Local::now().day(),
-        Local::now().hour(), Local::now().minute(), Local::now().second());
+    trace!(
+        "=============== [ Start at : {}-{}-{} {}:{}:{} ] ================",
+        Local::now().year(),
+        Local::now().month(),
+        Local::now().day(),
+        Local::now().hour(),
+        Local::now().minute(),
+        Local::now().second()
+    );
 
     info!("fileDRust started.");
     trace!("{:?}", &cli);
-    let (action_sender, action_receiver) = mpsc::channel::<FileAction>();
 
     let config: Option<configure::Config> = match get_config() {
         Some(conf) => Some(conf),
@@ -103,8 +108,8 @@ fn main() -> io::Result<()> {
                 info!("config.toml 설정파일이 없습니다.");
                 exit(0);
             }
-            Some(x) => {
-                remote_sync(x);
+            Some(config_info) => {
+                remote_sync(config_info)?;
             }
         },
     }

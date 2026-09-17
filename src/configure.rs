@@ -1,6 +1,7 @@
 use log::trace;
 use serde::Deserialize;
 use std::option::Option;
+use std::time::Duration;
 use std::{env, fs};
 
 #[derive(Debug, Deserialize, Clone)]
@@ -13,10 +14,12 @@ pub struct Config {
 #[derive(Debug, Deserialize, Clone)]
 pub struct SourceConfig {
     //Local environment to detect change points
-    pub working_dir: Option<String>,         //Working directory
+    pub working_dir: Option<String>,  //Working directory
     pub reflect_temporary_file: bool, //Whether it reflects temporary files (as sample.txt~, ~$n sample.docx)
     pub reflect_delete: bool,         // Whether it reflects file deletion and path deletion
-    pub pending_delete_time: Option<String>, // min? hour? todo more explain..
+    /// Delay before a local delete is applied remotely. Empty = immediate.
+    /// Examples: "30s", "5m", "1h". A bare number is minutes.
+    pub pending_delete_time: Option<String>,
     pub path_list: Option<Vec<String>>, //(optional) Path to detect under the working directory. Default: <working_dir>/
 }
 #[derive(Debug, Deserialize, Clone)]
@@ -38,9 +41,103 @@ pub(crate) fn get_config() -> Option<Config> {
     let config_contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(e) => {
-            trace!("config.toml 파일이 존재하지 않습니다.");
+            trace!("config.toml 파일이 존재하지 않습니다: {e}");
             return None;
         }
     };
-    Some(toml::from_str(&config_contents).expect("REASON"))
+    match toml::from_str(&config_contents) {
+        Ok(config) => Some(config),
+        Err(err) => {
+            trace!("config.toml 파싱 실패: {err}");
+            None
+        }
+    }
+}
+
+impl SourceConfig {
+    pub fn pending_delete_delay(&self) -> Result<Duration, String> {
+        parse_pending_delete_time(self.pending_delete_time.as_deref())
+    }
+}
+
+pub fn parse_pending_delete_time(raw: Option<&str>) -> Result<Duration, String> {
+    let Some(original) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Duration::ZERO);
+    };
+    let compact: String = original
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let split = compact
+        .find(|c: char| c.is_ascii_alphabetic())
+        .unwrap_or(compact.len());
+    let (num, unit) = compact.split_at(split);
+    let n: u64 = num
+        .parse()
+        .map_err(|_| format!("invalid pending_delete_time: {original}"))?;
+    let secs = match unit {
+        "" | "m" | "min" | "mins" | "minute" | "minutes" => n.saturating_mul(60),
+        "s" | "sec" | "secs" | "second" | "seconds" => n,
+        "h" | "hr" | "hrs" | "hour" | "hours" => n.saturating_mul(3600),
+        "d" | "day" | "days" => n.saturating_mul(86400),
+        "ms" => return Ok(Duration::from_millis(n)),
+        _ => return Err(format!("invalid pending_delete_time unit: {original}")),
+    };
+    Ok(Duration::from_secs(secs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_pending_delete_time;
+    use std::time::Duration;
+
+    #[test]
+    fn empty_is_immediate() {
+        assert_eq!(parse_pending_delete_time(None).unwrap(), Duration::ZERO);
+        assert_eq!(parse_pending_delete_time(Some("")).unwrap(), Duration::ZERO);
+        assert_eq!(
+            parse_pending_delete_time(Some("  ")).unwrap(),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn parses_units() {
+        assert_eq!(
+            parse_pending_delete_time(Some("30s")).unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_pending_delete_time(Some("5m")).unwrap(),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            parse_pending_delete_time(Some("5")).unwrap(),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            parse_pending_delete_time(Some("1h")).unwrap(),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            parse_pending_delete_time(Some("500ms")).unwrap(),
+            Duration::from_millis(500)
+        );
+    }
+
+    #[test]
+    fn rejects_bad_unit() {
+        assert!(parse_pending_delete_time(Some("3w")).is_err());
+        assert!(parse_pending_delete_time(Some("abc")).is_err());
+    }
+
+    #[test]
+    fn repo_config_parses() {
+        let raw = std::fs::read_to_string("config.toml").expect("config.toml");
+        let cfg: super::Config = toml::from_str(&raw).expect("valid config.toml");
+        assert_eq!(cfg.source.pending_delete_delay().unwrap(), Duration::ZERO);
+        assert!(!cfg.source.reflect_delete);
+        assert_eq!(cfg.system.applier_thread, Some(3));
+    }
 }
