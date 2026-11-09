@@ -1,6 +1,7 @@
 use log::trace;
 use serde::Deserialize;
 use std::option::Option;
+use std::path::PathBuf;
 use std::time::Duration;
 use std::{env, fs};
 
@@ -9,6 +10,14 @@ pub struct Config {
     pub source: SourceConfig,
     pub target: TargetConfig,
     pub system: SystemConfig,
+    pub backup: Option<BackupConfig>,
+}
+
+#[derive(Debug, Default, Deserialize, Clone)]
+pub struct BackupConfig {
+    pub source: Option<PathBuf>,
+    #[serde(default)]
+    pub targets: Vec<PathBuf>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -91,6 +100,45 @@ pub fn parse_pending_delete_time(raw: Option<&str>) -> Result<Duration, String> 
 mod tests {
     use super::parse_pending_delete_time;
     use std::time::Duration;
+
+    const LEGACY_CONFIG: &str = r#"
+        [source]
+        reflect_temporary_file = false
+        reflect_delete = false
+        [target]
+        [system]
+    "#;
+
+    #[test]
+    fn config_without_backup_remains_valid() {
+        let config: super::Config = toml::from_str(LEGACY_CONFIG).unwrap();
+        assert!(config.backup.is_none());
+    }
+
+    #[test]
+    fn parses_backup_defaults() {
+        let raw = format!(
+            "{LEGACY_CONFIG}\n[backup]\nsource = './TEMP'\ntargets = ['./backup1', './backup2']"
+        );
+        let config: super::Config = toml::from_str(&raw).unwrap();
+        let backup = config.backup.unwrap();
+        assert_eq!(backup.source, Some("./TEMP".into()));
+        assert_eq!(
+            backup.targets,
+            vec![std::path::PathBuf::from("./backup1"), "./backup2".into()]
+        );
+    }
+
+    #[test]
+    fn partial_backup_defaults_remain_valid() {
+        for fields in ["", "source = './TEMP'", "targets = ['./backup1']"] {
+            let raw = format!("{LEGACY_CONFIG}\n[backup]\n{fields}");
+            let config: super::Config = toml::from_str(&raw).unwrap();
+            let backup = config.backup.unwrap();
+            assert_eq!(backup.source.is_some(), fields.starts_with("source"));
+            assert_eq!(backup.targets.is_empty(), !fields.starts_with("targets"));
+        }
+    }
 
     #[test]
     fn empty_is_immediate() {

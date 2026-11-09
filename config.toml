@@ -13,3 +13,7 @@ target_working_dir = ""
 
 [system]
 applier_thread = 3
+
+[backup]
+source = "./TEMP"
+targets = ["./backup1", "./backup2"]

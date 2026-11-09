@@ -17,6 +17,26 @@ cargo run --locked -- restore --backup-path ./backup1 --restore-to ./recovered
 - manifest는 서명되지 않으며, 악의적인 동시 파일시스템 변경을 방어하는 스냅샷 기능은 없습니다.
 - 파일 내용·디렉토리 구조를 다루며 버전 이력·증분 백업·소유권·ACL 보존 기능은 없습니다.
 
+### 기본 백업 설정
+
+실행 디렉토리의 `config.toml`에 선택적 `[backup]`을 지정하면 인자 없이 백업할 수 있습니다.
+기존 `[source]`, `[target]`, `[system]` 테이블도 필요합니다.
+
+```toml
+[backup]
+source = "./TEMP"
+targets = ["./backup1", "./backup2"]
+```
+
+```sh
+cargo run --locked -- backup
+cargo run --locked -- backup --source ./other
+cargo run --locked -- backup --targets ./other-backup
+```
+
+CLI 인자는 원본과 대상 설정을 각각 덮어씁니다. 대상 목록은 병합하지 않습니다.
+상대 경로는 실행 디렉토리 기준이며, 최종 원본·대상이 없으면 오류로 종료합니다.
+
 ## 실시간 원격 동기화
 
 ```sh
