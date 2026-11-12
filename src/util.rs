@@ -1,12 +1,15 @@
 use crate::configure::Config;
 use log::info;
 use sha2::{Digest, Sha256};
-use ssh2::{Session, Sftp};
+use ssh2::{CheckResult, KnownHostFileKind, KnownHosts, OpenFlags, OpenType, Session, Sftp};
 use std::env;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
+
+static UPLOAD_ID: AtomicU64 = AtomicU64::new(0);
 
 pub fn calculate_hash(path: &Path) -> io::Result<String> {
     let file = fs::File::open(path)?;
@@ -66,6 +69,16 @@ impl RemoteSync {
         session.set_tcp_stream(tcp);
         session.set_timeout(30_000);
         session.handshake()?;
+        let home = env::var_os("HOME").ok_or("HOME is not set; cannot locate SSH known_hosts")?;
+        let mut hosts = session.known_hosts()?;
+        hosts.read_file(
+            &PathBuf::from(home).join(".ssh/known_hosts"),
+            KnownHostFileKind::OpenSSH,
+        )?;
+        let (key, _) = session
+            .host_key()
+            .ok_or("SSH server did not provide a host key")?;
+        check_known_host(&hosts, ip, key)?;
         session.userauth_password(user, password)?;
         session.set_keepalive(true, 30);
 
@@ -127,9 +140,50 @@ impl RemoteSync {
             sftp_mkdir_all(&sftp, &parent)?;
         }
         let mut src = fs::File::open(local)?;
-        let mut dst = sftp.create(Path::new(&remote)).map_err(ssh_io)?;
-        io::copy(&mut src, &mut dst)?;
-        Ok(())
+        let temporary = format!(
+            "{remote}.filedrust-{}-{}.tmp",
+            std::process::id(),
+            UPLOAD_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut dst = sftp
+            .open_mode(
+                Path::new(&temporary),
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
+                0o600,
+                OpenType::File,
+            )
+            .map_err(ssh_io)?;
+        let result = (|| {
+            io::copy(&mut src, &mut dst)?;
+            dst.fsync().map_err(ssh_io)?;
+            dst.close().map_err(ssh_io)?;
+            let mut channel = self
+                .session
+                .as_ref()
+                .unwrap()
+                .channel_session()
+                .map_err(ssh_io)?;
+            channel
+                .exec(&replacement_command(&temporary, &remote))
+                .map_err(ssh_io)?;
+            io::copy(&mut channel, &mut io::sink())?;
+            io::copy(&mut channel.stderr(), &mut io::sink())?;
+            channel.wait_close().map_err(ssh_io)?;
+            if channel.exit_status().map_err(ssh_io)? != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "remote mv -fT failed; destination was not directly overwritten",
+                ));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            drop(dst);
+            if let Err(err) = sftp.unlink(Path::new(&temporary)) {
+                log::warn!("cannot remove temporary upload {temporary}: {err}");
+            }
+        }
+        result
     }
 
     pub fn remove_remote(&self, local: &Path) -> io::Result<()> {
@@ -151,7 +205,7 @@ impl RemoteSync {
             Ok(()) => Ok(()),
             Err(_) if to.is_file() => {
                 self.upload_file(to)?;
-                let _ = remove_remote_path(&sftp, &src);
+                remove_remote_path(&sftp, &src)?;
                 Ok(())
             }
             Err(err) => Err(ssh_io(err)),
@@ -181,6 +235,35 @@ fn required_str<'a>(
 
 fn ssh_io(err: ssh2::Error) -> io::Error {
     io::Error::new(io::ErrorKind::Other, err.to_string())
+}
+
+fn check_known_host(hosts: &KnownHosts, host: &str, key: &[u8]) -> io::Result<()> {
+    if host.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SSH host contains NUL",
+        ));
+    }
+    match hosts.check_port(host, 22, key) {
+        CheckResult::Match => Ok(()),
+        CheckResult::Mismatch => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SSH host key changed; verify known_hosts out of band",
+        )),
+        CheckResult::NotFound => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SSH host is not in ~/.ssh/known_hosts; verify and register its key first",
+        )),
+        CheckResult::Failure => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SSH host key verification failed",
+        )),
+    }
+}
+
+fn replacement_command(temporary: &str, destination: &str) -> String {
+    let quote = |path: &str| format!("'{}'", path.replace('\'', "'\\''"));
+    format!("mv -fT -- {} {}", quote(temporary), quote(destination))
 }
 
 fn wait_until_stable(path: &Path, max: Duration) -> io::Result<()> {
@@ -295,7 +378,7 @@ fn sftp_mkdir_all(sftp: &Sftp, path: &str) -> io::Result<()> {
 
 fn remove_remote_path(sftp: &Sftp, remote: &str) -> io::Result<()> {
     let path = Path::new(remote);
-    match sftp.stat(path) {
+    match sftp.lstat(path) {
         Ok(stat) if stat.is_dir() => {
             let entries = sftp.readdir(path).map_err(ssh_io)?;
             for (child, _) in entries {
@@ -304,10 +387,8 @@ fn remove_remote_path(sftp: &Sftp, remote: &str) -> io::Result<()> {
             sftp.rmdir(path).map_err(ssh_io)
         }
         Ok(_) => sftp.unlink(path).map_err(ssh_io),
-        Err(_) => match sftp.unlink(path) {
-            Ok(()) => Ok(()),
-            Err(_) => sftp.rmdir(path).map_err(ssh_io),
-        },
+        Err(err) if err.code() == ssh2::ErrorCode::SFTP(2) => Ok(()),
+        Err(err) => Err(ssh_io(err)),
     }
 }
 
@@ -350,5 +431,51 @@ mod tests {
     fn normalize_strips_dot_and_parent() {
         let path = normalize_abs(Path::new("./TEMP/../TEMP/x")).unwrap();
         assert!(path.ends_with("TEMP/x"));
+    }
+
+    #[test]
+    fn host_verification_rejects_unknown_and_changed_keys() {
+        let session = ssh2::Session::new().unwrap();
+        let mut hosts = session.known_hosts().unwrap();
+        assert!(super::check_known_host(&hosts, "example.test", b"key").is_err());
+        hosts
+            .add("example.test", b"key", "", ssh2::KnownHostKeyFormat::SshRsa)
+            .unwrap();
+        assert!(super::check_known_host(&hosts, "example.test", b"key").is_ok());
+        assert!(super::check_known_host(&hosts, "example.test", b"changed").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_handles_shell_characters_and_refuses_directories() {
+        let root = env::temp_dir().join(format!("filedrust-move-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let temporary = root.join("new '; touch injected; '.txt");
+        let destination = root.join("old ' file.txt");
+        std::fs::write(&temporary, b"new").unwrap();
+        std::fs::write(&destination, b"old").unwrap();
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(super::replacement_command(
+                temporary.to_str().unwrap(),
+                destination.to_str().unwrap(),
+            ))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new");
+        std::fs::write(&temporary, b"retry").unwrap();
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(super::replacement_command(
+                temporary.to_str().unwrap(),
+                root.to_str().unwrap(),
+            ))
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
