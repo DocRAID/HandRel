@@ -2,6 +2,7 @@ mod configure;
 mod local_recovery;
 mod logging;
 mod remote_sync;
+mod sync_queue;
 mod util;
 
 use crate::configure::{get_config, BackupConfig, Config};

@@ -1,21 +1,22 @@
 use crate::configure::Config;
+use crate::sync_queue::{is_internal_path, ActionQueue};
 use crate::util::{normalize_abs, RemoteSync};
 use log::{error, info, trace, warn};
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
-use threadpool::ThreadPool;
+use std::time::{Duration, Instant, SystemTime};
 
 const FILE_DEBOUNCE: Duration = Duration::from_millis(400);
 const RENAME_PAIR_WAIT: Duration = Duration::from_millis(500);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum ActionDetermine {
     CreateFile,
     CreateDir,
@@ -28,7 +29,7 @@ enum ActionDetermine {
     FileReady,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileAction {
     act: ActionDetermine,
     path: PathBuf,
@@ -46,46 +47,41 @@ pub fn remote_sync(config: Config) -> std::io::Result<()> {
     let running = Arc::new(AtomicBool::new(true));
     {
         let running = Arc::clone(&running);
-        ctrlc::set_handler(move || {
-            info!("Shutting down remote sync...");
-            running.store(false, Ordering::SeqCst);
-        })
-        .expect("Error setting Ctrl-C handler");
+        ctrlc::set_handler(move || running.store(false, Ordering::SeqCst))
+            .map_err(std::io::Error::other)?;
     }
-
-    info!("fileDRust remote agent started.");
-
     let delete_delay = config
         .source
         .pending_delete_delay()
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
-    let applier_limit = config.system.applier_thread.filter(|&n| n > 0).unwrap_or(4);
-
-    let mut ssh = RemoteSync::new(config.clone());
-    ssh.connect().map_err(|err| {
-        std::io::Error::new(std::io::ErrorKind::ConnectionRefused, err.to_string())
-    })?;
-    ssh.validate_path_access()?;
-    let ssh = Arc::new(Mutex::new(ssh));
-
+    let queue = Arc::new(Mutex::new(ActionQueue::open(&config)?));
+    let (wake_sender, wake_receiver) = mpsc::channel();
+    let worker_queue = Arc::clone(&queue);
+    let worker_running = Arc::clone(&running);
+    let remote = RemoteSync::new(config.clone());
+    let worker = thread::spawn(move || {
+        let result = apply_queue(remote, worker_queue, wake_receiver);
+        if result.is_err() {
+            worker_running.store(false, Ordering::SeqCst);
+        }
+        result
+    });
     let (action_sender, action_receiver) = mpsc::channel();
     let source = Arc::new(config.source.clone());
-    let listen_path_list = listen_paths(&config);
-
-    for dir in listen_path_list {
-        let action_sender = action_sender.clone();
+    let mut listeners = Vec::new();
+    for dir in listen_paths(&config) {
+        let sender = action_sender.clone();
         let source = Arc::clone(&source);
-        thread::spawn(move || {
-            if let Err(err) = listener(action_sender, &dir, source) {
-                error!("listener stopped on {}: {err}", dir.display());
-            }
-        });
+        let running = Arc::clone(&running);
+        listeners.push(thread::spawn(move || {
+            watch_loop(sender, dir, source, running)
+        }));
     }
     drop(action_sender);
-
     let mut controller = Controller {
-        ssh,
-        pool: ThreadPool::new(applier_limit),
+        queue,
+        wake_sender,
+        failure: None,
         reflect_delete: config.source.reflect_delete,
         reflect_temp: config.source.reflect_temporary_file,
         delete_delay,
@@ -95,27 +91,40 @@ pub fn remote_sync(config: Config) -> std::io::Result<()> {
         untracked_from: None,
         running,
     };
-
     while controller.running.load(Ordering::SeqCst) {
         match action_receiver.recv_timeout(controller.next_wait()) {
             Ok(action) => controller.ingest(action),
-            Err(RecvTimeoutError::Timeout) => controller.flush_due(Instant::now()),
-            Err(RecvTimeoutError::Disconnected) => {
-                warn!("[SEND] listener channel closed");
-                break;
-            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
+        controller.flush_due(Instant::now());
     }
-
+    controller.running.store(false, Ordering::SeqCst);
+    for listener in listeners {
+        listener
+            .join()
+            .map_err(|_| std::io::Error::other("watcher thread panicked"))?;
+    }
+    for action in action_receiver.try_iter() {
+        controller.ingest(action);
+    }
     controller.flush_all();
-    controller.pool.join();
-    info!("remote sync stopped.");
+    let _ = controller.wake_sender.send(true);
+    let result = worker
+        .join()
+        .map_err(|_| std::io::Error::other("sync worker panicked"))?;
+    if let Some(err) = controller.failure {
+        return Err(err);
+    }
+    result?;
+    info!("remote sync stopped; unapplied actions remain in the journal");
     Ok(())
 }
 
 struct Controller {
-    ssh: Arc<Mutex<RemoteSync>>,
-    pool: ThreadPool,
+    queue: Arc<Mutex<ActionQueue>>,
+    wake_sender: Sender<bool>,
+    failure: Option<std::io::Error>,
     reflect_delete: bool,
     reflect_temp: bool,
     delete_delay: Duration,
@@ -396,14 +405,17 @@ impl Controller {
         for action in files {
             self.dispatch(action);
         }
-        let deletes: Vec<PathBuf> = self.pending_delete.drain().map(|(path, _)| path).collect();
-        for path in deletes {
-            self.dispatch(FileAction {
-                act: ActionDetermine::Remove,
-                path,
-                dest: None,
-                tracker: None,
-            });
+        let deletes: Vec<(PathBuf, Instant)> = self.pending_delete.drain().collect();
+        for (path, at) in deletes {
+            self.dispatch_at(
+                FileAction {
+                    act: ActionDetermine::Remove,
+                    path,
+                    dest: None,
+                    tracker: None,
+                },
+                SystemTime::now() + at.saturating_duration_since(Instant::now()),
+            );
         }
         let renames: Vec<PendingRename> = self.pending_rename.drain().map(|(_, p)| p).collect();
         for pending in renames {
@@ -442,20 +454,32 @@ impl Controller {
         }
     }
 
-    fn dispatch(&self, action: FileAction) {
-        let ssh = Arc::clone(&self.ssh);
-        self.pool.execute(move || {
-            trace!("[SEND] Running {:?} at {:?}", action.act, action.path);
-            match ssh.lock() {
-                Ok(mut remote) => apply_with_retry(&mut remote, &action),
-                Err(err) => error!("[SEND] SSH mutex poisoned: {err}"),
+    fn dispatch(&mut self, action: FileAction) {
+        self.dispatch_at(action, SystemTime::now());
+    }
+
+    fn dispatch_at(&mut self, action: FileAction, due_at: SystemTime) {
+        if self.failure.is_some() {
+            return;
+        }
+        let result = self
+            .queue
+            .lock()
+            .map_err(|_| std::io::Error::other("sync journal mutex poisoned"))
+            .and_then(|mut queue| queue.push(action, due_at));
+        match result {
+            Ok(()) => {
+                let _ = self.wake_sender.send(false);
             }
-            trace!("[SEND] Finish {:?} at {:?}", action.act, action.path);
-        });
+            Err(err) => {
+                self.failure = Some(err);
+                self.running.store(false, Ordering::SeqCst);
+            }
+        }
     }
 }
 
-fn apply_with_retry(remote: &mut RemoteSync, action: &FileAction) {
+fn apply_with_retry(remote: &mut RemoteSync, action: &FileAction) -> std::io::Result<()> {
     let result = apply_file_action(remote, action).or_else(|err| {
         warn!(
             "[SEND] apply failed {:?}: {err}; reconnecting once",
@@ -467,12 +491,58 @@ fn apply_with_retry(remote: &mut RemoteSync, action: &FileAction) {
         remote.validate_path_access()?;
         apply_file_action(remote, action)
     });
-    match result {
-        Ok(()) => info!("[SEND] applied {:?} -> {:?}", action.act, action.path),
-        Err(err) => error!(
-            "[SEND] apply failed {:?} {:?}: {err}",
-            action.act, action.path
-        ),
+    if result.is_ok() {
+        info!("[SEND] applied {:?} -> {:?}", action.act, action.path);
+    }
+    result
+}
+
+fn apply_queue(
+    mut remote: RemoteSync,
+    queue: Arc<Mutex<ActionQueue>>,
+    wake: mpsc::Receiver<bool>,
+) -> std::io::Result<()> {
+    let mut stopping = false;
+    let mut retry_at = Instant::now();
+    loop {
+        for stop in wake.try_iter() {
+            stopping |= stop;
+        }
+        let action = queue
+            .lock()
+            .map_err(|_| std::io::Error::other("sync journal mutex poisoned"))?
+            .front();
+        if let Some(queued) = action {
+            if queued.due_at <= SystemTime::now() && Instant::now() >= retry_at {
+                match apply_with_retry(&mut remote, &queued.action) {
+                    Ok(()) => {
+                        queue
+                            .lock()
+                            .map_err(|_| std::io::Error::other("sync journal mutex poisoned"))?
+                            .acknowledge()?;
+                        continue;
+                    }
+                    Err(err) => {
+                        error!("[SEND] retained {:?} for retry: {err}", queued.action.path);
+                        retry_at = Instant::now() + Duration::from_secs(5);
+                    }
+                }
+            }
+        }
+        if stopping {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let wait = if retry_at > now {
+            retry_at - now
+        } else {
+            Duration::from_secs(5)
+        };
+        match wake.recv_timeout(wait) {
+            Ok(stop) => stopping |= stop,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => stopping = true,
+        }
     }
 }
 
@@ -480,6 +550,11 @@ fn apply_file_action(remote: &RemoteSync, action: &FileAction) -> std::io::Resul
     match action.act {
         ActionDetermine::CreateDir => remote.create_remote_dir(&action.path),
         ActionDetermine::CreateFile | ActionDetermine::ModifyFile => {
+            match std::fs::metadata(&action.path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err),
+                Ok(_) => {}
+            }
             if action.path.is_dir() {
                 remote.create_remote_dir(&action.path)
             } else {
@@ -523,33 +598,162 @@ fn listen_paths(config: &Config) -> Vec<PathBuf> {
     }
 }
 
-fn listener(
-    action_sender: Sender<FileAction>,
-    path: &Path,
+fn watch_loop(
+    sender: Sender<FileAction>,
+    path: PathBuf,
     config: Arc<crate::configure::SourceConfig>,
+    running: Arc<AtomicBool>,
+) {
+    let mut known = HashSet::new();
+    let mut recovering = false;
+    while running.load(Ordering::SeqCst) {
+        if let Err(err) = listener(&sender, &path, &config, &running, &mut known, recovering) {
+            error!("watcher on {} will restart: {err}", path.display());
+            recovering = true;
+            for _ in 0..4 {
+                if !running.load(Ordering::SeqCst) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+fn scan_paths(root: &Path) -> std::io::Result<HashSet<PathBuf>> {
+    let mut paths = HashSet::new();
+    for entry in walkdir::WalkDir::new(root) {
+        let entry = entry.map_err(std::io::Error::other)?;
+        if entry.path() != root && !is_internal_path(entry.path()) {
+            paths.insert(entry.path().to_path_buf());
+        }
+    }
+    Ok(paths)
+}
+
+fn recovery_actions(
+    known: &HashSet<PathBuf>,
+    current: &HashSet<PathBuf>,
+    config: &crate::configure::SourceConfig,
+) -> Vec<FileAction> {
+    let mut actions = Vec::new();
+    if config.reflect_delete {
+        for path in known.difference(current) {
+            if config.reflect_temporary_file || !is_temp_path(path) {
+                actions.push(FileAction {
+                    act: ActionDetermine::Remove,
+                    path: path.clone(),
+                    dest: None,
+                    tracker: None,
+                });
+            }
+        }
+    }
+    let mut paths: Vec<_> = current.iter().collect();
+    paths.sort();
+    for path in paths {
+        if config.reflect_temporary_file || !is_temp_path(path) {
+            actions.push(FileAction {
+                act: if path.is_dir() {
+                    ActionDetermine::CreateDir
+                } else {
+                    ActionDetermine::CreateFile
+                },
+                path: path.clone(),
+                dest: None,
+                tracker: None,
+            });
+        }
+    }
+    actions
+}
+
+fn listener(
+    sender: &Sender<FileAction>,
+    path: &Path,
+    config: &crate::configure::SourceConfig,
+    running: &AtomicBool,
+    known: &mut HashSet<PathBuf>,
+    recovering: bool,
 ) -> notify::Result<()> {
     if !path.exists() {
-        warn!("listen path missing, creating {}", path.display());
         std::fs::create_dir_all(path)?;
     }
-    let watch_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    info!("watching {}", watch_path.display());
-
+    let watch_path = path.canonicalize()?;
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(tx)?;
     watcher.watch(&watch_path, RecursiveMode::Recursive)?;
-
-    for res in rx {
-        match res {
-            Ok(event) => {
-                trace!("event: {:?}", event);
-                for action in actions_from_event(event, &config) {
-                    if action_sender.send(action).is_err() {
-                        return Ok(());
+    let current = scan_paths(&watch_path)?;
+    if recovering {
+        sender
+            .send(FileAction {
+                act: ActionDetermine::CreateDir,
+                path: watch_path.clone(),
+                dest: None,
+                tracker: None,
+            })
+            .map_err(|_| notify::Error::generic("sync controller stopped"))?;
+        for action in recovery_actions(known, &current, config) {
+            sender
+                .send(action)
+                .map_err(|_| notify::Error::generic("sync controller stopped"))?;
+        }
+    }
+    *known = current;
+    info!("watching {}", watch_path.display());
+    while running.load(Ordering::SeqCst) {
+        let mut event = match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(event) => event?,
+            Err(RecvTimeoutError::Timeout) => {
+                if !watch_path.exists() {
+                    return Err(notify::Error::generic("watched directory disappeared"));
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(notify::Error::generic("watch channel closed"))
+            }
+        };
+        if event.need_rescan() {
+            return Err(notify::Error::generic(
+                "watch events were lost; rescan required",
+            ));
+        }
+        event.paths.retain(|path| !is_internal_path(path));
+        if matches!(event.kind, EventKind::Remove(_)) {
+            for removed in &event.paths {
+                known.retain(|path| !path.starts_with(removed));
+            }
+        }
+        for action in actions_from_event(event, config) {
+            match action.act {
+                ActionDetermine::Remove | ActionDetermine::RenameFrom => {
+                    known.retain(|path| !path.starts_with(&action.path))
+                }
+                ActionDetermine::RenameFile | ActionDetermine::RenameDir => {
+                    known.retain(|path| !path.starts_with(&action.path));
+                    if let Some(dest) = &action.dest {
+                        known.insert(dest.clone());
+                        if dest.is_dir() {
+                            known.extend(scan_paths(dest)?);
+                        }
                     }
                 }
+                ActionDetermine::CreateDir | ActionDetermine::RenameTo => {
+                    known.insert(action.path.clone());
+                    if action.path.is_dir() {
+                        known.extend(scan_paths(&action.path)?);
+                    }
+                }
+                _ => {
+                    known.insert(action.path.clone());
+                }
             }
-            Err(e) => warn!("watch error: {e}"),
+            sender
+                .send(action)
+                .map_err(|_| notify::Error::generic("sync controller stopped"))?;
         }
     }
     Ok(())
@@ -737,8 +941,8 @@ mod tests {
 
     #[test]
     fn create_event_becomes_create_file() {
-        let event = Event::new(EventKind::Create(CreateKind::File))
-            .add_path(PathBuf::from("TEMP/a.txt"));
+        let event =
+            Event::new(EventKind::Create(CreateKind::File)).add_path(PathBuf::from("TEMP/a.txt"));
         let actions = actions_from_event(event, &source(false, false));
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].act, ActionDetermine::CreateFile);
@@ -746,8 +950,8 @@ mod tests {
 
     #[test]
     fn skips_temp_create_when_disabled() {
-        let event = Event::new(EventKind::Create(CreateKind::File))
-            .add_path(PathBuf::from("TEMP/a.txt~"));
+        let event =
+            Event::new(EventKind::Create(CreateKind::File)).add_path(PathBuf::from("TEMP/a.txt~"));
         let actions = actions_from_event(event, &source(false, false));
         assert!(actions.is_empty());
     }
@@ -770,12 +974,35 @@ mod tests {
 
     #[test]
     fn remove_respects_flag() {
-        let event = Event::new(EventKind::Remove(RemoveKind::File))
-            .add_path(PathBuf::from("TEMP/a.txt"));
+        let event =
+            Event::new(EventKind::Remove(RemoveKind::File)).add_path(PathBuf::from("TEMP/a.txt"));
         assert!(actions_from_event(event.clone(), &source(false, false)).is_empty());
         assert_eq!(
             actions_from_event(event, &source(true, false))[0].act,
             ActionDetermine::Remove
         );
+    }
+
+    #[test]
+    fn recovery_replays_current_files_and_respects_delete_and_temp_flags() {
+        use std::collections::HashSet;
+        let gone = PathBuf::from("/filedrust-test/gone");
+        let present = PathBuf::from("/filedrust-test/present");
+        let temporary = PathBuf::from("/filedrust-test/editor.tmp");
+        let known = HashSet::from([gone.clone(), present.clone()]);
+        let current = HashSet::from([present.clone(), temporary.clone()]);
+        let actions = super::recovery_actions(&known, &current, &source(true, false));
+        assert!(actions
+            .iter()
+            .any(|action| action.act == ActionDetermine::Remove && action.path == gone));
+        assert!(actions
+            .iter()
+            .any(|action| action.act == ActionDetermine::CreateFile && action.path == present));
+        assert!(!actions.iter().any(|action| action.path == temporary));
+        let actions = super::recovery_actions(&known, &current, &source(false, true));
+        assert!(!actions
+            .iter()
+            .any(|action| action.act == ActionDetermine::Remove));
+        assert!(actions.iter().any(|action| action.path == temporary));
     }
 }

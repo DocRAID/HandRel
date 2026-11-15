@@ -208,6 +208,29 @@ impl RemoteSync {
                 remove_remote_path(&sftp, &src)?;
                 Ok(())
             }
+            Err(_) if matches!(sftp.lstat(Path::new(&src)), Err(err) if err.code() == ssh2::ErrorCode::SFTP(2)) => {
+                match fs::metadata(to) {
+                    Ok(metadata) if metadata.is_dir() => {
+                        for entry in walkdir::WalkDir::new(to) {
+                            let entry = entry.map_err(io::Error::other)?;
+                            if entry.file_type().is_dir() {
+                                self.create_remote_dir(entry.path())?;
+                            } else if entry.file_type().is_file() {
+                                self.upload_file(entry.path())?;
+                            } else {
+                                return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot replay a directory containing symlinks or special files"));
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err),
+                    Ok(_) => Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "unsupported rename destination",
+                    )),
+                }
+            }
             Err(err) => Err(ssh_io(err)),
         }
     }
