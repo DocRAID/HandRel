@@ -69,17 +69,31 @@ impl RemoteSync {
         session.set_tcp_stream(tcp);
         session.set_timeout(30_000);
         session.handshake()?;
-        let home = env::var_os("HOME").ok_or("HOME is not set; cannot locate SSH known_hosts")?;
-        let mut hosts = session.known_hosts()?;
-        hosts.read_file(
-            &PathBuf::from(home).join(".ssh/known_hosts"),
-            KnownHostFileKind::OpenSSH,
+        info!("SSH login method: password (target_password); verifying server identity before sending credentials");
+        let home = env::var_os("HOME").ok_or(
+            "SSH server identity verification failed: HOME is not set; password authentication was not attempted",
         )?;
-        let (key, _) = session
-            .host_key()
-            .ok_or("SSH server did not provide a host key")?;
-        check_known_host(&hosts, ip, key)?;
-        session.userauth_password(user, password)?;
+        let mut hosts = session.known_hosts().map_err(|err| {
+            format!("SSH server identity verification failed: {err}; password authentication was not attempted")
+        })?;
+        let known_hosts = PathBuf::from(home).join(".ssh/known_hosts");
+        hosts.read_file(&known_hosts, KnownHostFileKind::OpenSSH).map_err(|err| {
+            format!(
+                "SSH server identity verification failed: cannot read {}: {err}; password authentication was not attempted. known_hosts is the server trust list, not a login key; verify the server fingerprint and register its key first",
+                known_hosts.display()
+            )
+        })?;
+        let (key, _) = session.host_key().ok_or(
+            "SSH server identity verification failed: server did not provide a host key; password authentication was not attempted",
+        )?;
+        check_known_host(&hosts, ip, key).map_err(|err| {
+            format!("SSH server identity verification failed: {err}; password authentication was not attempted")
+        })?;
+        session.userauth_password(user, password).map_err(|err| {
+            format!(
+                "SSH password authentication failed for {user}@{ip} using target_password: {err}"
+            )
+        })?;
         session.set_keepalive(true, 30);
 
         self.session = Some(session);
