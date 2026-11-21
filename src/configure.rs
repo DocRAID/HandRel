@@ -1,9 +1,9 @@
 use log::trace;
 use serde::Deserialize;
 use std::option::Option;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
-use std::{env, fs};
+use std::{env, fs, io};
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
@@ -37,7 +37,37 @@ pub struct TargetConfig {
     pub target_ip: Option<String>,          // target connection ip
     pub target_user: Option<String>,        // target connection user
     pub target_password: Option<String>,    //target connection password
+    pub target_ssh_key: Option<String>,     // SSH private key file path
     pub target_working_dir: Option<String>, // Working directory
+}
+
+pub enum TargetAuthentication<'a> {
+    Password(&'a str),
+    PrivateKey(&'a Path),
+}
+
+impl TargetConfig {
+    pub fn authentication(&self) -> io::Result<TargetAuthentication<'_>> {
+        if let Some(password) = self
+            .target_password
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            return Ok(TargetAuthentication::Password(password));
+        }
+        if let Some(key) = self
+            .target_ssh_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Ok(TargetAuthentication::PrivateKey(Path::new(key)));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SSH 인증 정보가 없습니다: [target].target_password 또는 [target].target_ssh_key를 지정하세요.",
+        ))
+    }
 }
 #[derive(Debug, Deserialize, Clone)]
 pub struct SystemConfig {
@@ -187,5 +217,51 @@ mod tests {
         assert_eq!(cfg.source.pending_delete_delay().unwrap(), Duration::ZERO);
         assert!(!cfg.source.reflect_delete);
         assert_eq!(cfg.system.applier_thread, Some(3));
+    }
+
+    #[test]
+    fn password_takes_priority_without_modifying_its_contents() {
+        let target: super::TargetConfig = toml::from_str(
+            "target_password = ' password with spaces '\ntarget_ssh_key = '/unused/key'",
+        )
+        .unwrap();
+        assert!(matches!(
+            target.authentication().unwrap(),
+            super::TargetAuthentication::Password(" password with spaces ")
+        ));
+    }
+
+    #[test]
+    fn blank_or_missing_password_selects_private_key() {
+        for password in ["", "target_password = ''", "target_password = '   '"] {
+            let target: super::TargetConfig =
+                toml::from_str(&format!("{password}\ntarget_ssh_key = './test-key'")).unwrap();
+            match target.authentication().unwrap() {
+                super::TargetAuthentication::PrivateKey(path) => {
+                    assert_eq!(path, std::path::Path::new("./test-key"))
+                }
+                super::TargetAuthentication::Password(_) => {
+                    panic!("expected private-key authentication")
+                }
+            }
+        }
+        let target: super::TargetConfig = toml::from_str("target_password = 'password'").unwrap();
+        assert!(matches!(
+            target.authentication().unwrap(),
+            super::TargetAuthentication::Password("password")
+        ));
+    }
+
+    #[test]
+    fn missing_or_blank_authentication_is_rejected() {
+        for password in ["", "target_password = ''", "target_password = '   '"] {
+            for key in ["", "target_ssh_key = ''", "target_ssh_key = '   '"] {
+                let target: super::TargetConfig =
+                    toml::from_str(&format!("{password}\n{key}")).unwrap();
+                assert!(
+                    matches!(target.authentication(), Err(err) if err.kind() == std::io::ErrorKind::InvalidInput)
+                );
+            }
+        }
     }
 }

@@ -1,4 +1,4 @@
-use crate::configure::Config;
+use crate::configure::{Config, TargetAuthentication};
 use log::info;
 use sha2::{Digest, Sha256};
 use ssh2::{CheckResult, KnownHostFileKind, KnownHosts, OpenFlags, OpenType, Session, Sftp};
@@ -51,7 +51,7 @@ impl RemoteSync {
         let target_config = &self.config.target;
         let ip = required_str(&target_config.target_ip, "Target IP")?;
         let user = required_str(&target_config.target_user, "Target user")?;
-        let password = required_str(&target_config.target_password, "Target password")?;
+        let authentication = target_config.authentication()?;
         let _working_dir = required_str(
             &target_config.target_working_dir,
             "Target working directory",
@@ -69,31 +69,31 @@ impl RemoteSync {
         session.set_tcp_stream(tcp);
         session.set_timeout(30_000);
         session.handshake()?;
-        info!("SSH login method: password (target_password); verifying server identity before sending credentials");
+        let method = match &authentication {
+            TargetAuthentication::Password(_) => "password (target_password)",
+            TargetAuthentication::PrivateKey(_) => "SSH private key (target_ssh_key)",
+        };
+        info!("SSH login method: {method}; verifying server identity before sending credentials");
         let home = env::var_os("HOME").ok_or(
-            "SSH server identity verification failed: HOME is not set; password authentication was not attempted",
+            "SSH server identity verification failed: HOME is not set; login authentication was not attempted",
         )?;
         let mut hosts = session.known_hosts().map_err(|err| {
-            format!("SSH server identity verification failed: {err}; password authentication was not attempted")
+            format!("SSH server identity verification failed: {err}; login authentication was not attempted")
         })?;
         let known_hosts = PathBuf::from(home).join(".ssh/known_hosts");
         hosts.read_file(&known_hosts, KnownHostFileKind::OpenSSH).map_err(|err| {
             format!(
-                "SSH server identity verification failed: cannot read {}: {err}; password authentication was not attempted. known_hosts is the server trust list, not a login key; verify the server fingerprint and register its key first",
+                "SSH server identity verification failed: cannot read {}: {err}; login authentication was not attempted. known_hosts is the server trust list, not a login key; verify the server fingerprint and register its key first",
                 known_hosts.display()
             )
         })?;
         let (key, _) = session.host_key().ok_or(
-            "SSH server identity verification failed: server did not provide a host key; password authentication was not attempted",
+            "SSH server identity verification failed: server did not provide a host key; login authentication was not attempted",
         )?;
         check_known_host(&hosts, ip, key).map_err(|err| {
-            format!("SSH server identity verification failed: {err}; password authentication was not attempted")
+            format!("SSH server identity verification failed: {err}; login authentication was not attempted")
         })?;
-        session.userauth_password(user, password).map_err(|err| {
-            format!(
-                "SSH password authentication failed for {user}@{ip} using target_password: {err}"
-            )
-        })?;
+        authenticate(&session, user, ip, authentication)?;
         session.set_keepalive(true, 30);
 
         self.session = Some(session);
@@ -258,6 +258,32 @@ impl RemoteSync {
             .sftp()
             .map_err(ssh_io)
     }
+}
+
+fn authenticate(
+    session: &Session,
+    user: &str,
+    host: &str,
+    authentication: TargetAuthentication<'_>,
+) -> io::Result<()> {
+    let (result, method, setting) = match authentication {
+        TargetAuthentication::Password(password) => (
+            session.userauth_password(user, password),
+            "password",
+            "target_password",
+        ),
+        TargetAuthentication::PrivateKey(key) => (
+            session.userauth_pubkey_file(user, None, key, None),
+            "private-key",
+            "target_ssh_key",
+        ),
+    };
+    result.map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("SSH {method} authentication failed for {user}@{host} using {setting}: {err}"),
+        )
+    })
 }
 
 fn required_str<'a>(

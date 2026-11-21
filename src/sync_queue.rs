@@ -42,7 +42,6 @@ impl ActionQueue {
         for value in [
             &config.target.target_ip,
             &config.target.target_user,
-            &config.target.target_password,
             &config.target.target_working_dir,
         ] {
             if value.as_deref().is_none_or(|value| value.trim().is_empty()) {
@@ -52,6 +51,7 @@ impl ActionQueue {
                 ));
             }
         }
+        config.target.authentication()?;
         let destination = Destination {
             source: normalize_abs(Path::new(
                 config

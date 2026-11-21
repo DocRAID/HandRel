@@ -6,6 +6,7 @@ pending_delete_time = ""
 path_list = ["./TEMP"]
 
 [target]
+target_ssh_key = ""
 target_ip = ""
 target_user = ""
 target_password = ""
