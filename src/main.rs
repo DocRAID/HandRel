@@ -1,4 +1,5 @@
 mod configure;
+mod full_sync;
 mod local_recovery;
 mod logging;
 mod remote_sync;
@@ -51,7 +52,10 @@ enum Commands {
         restore_to: PathBuf,
     },
     /// 원격지와 실시간 백업을 수행합니다. (config.toml)
-    Sync,
+    Sync {
+        #[arg(short = 'a', long)]
+        all: bool,
+    },
 }
 
 fn resolve_backup(
@@ -115,13 +119,13 @@ fn main() -> io::Result<()> {
         } => {
             perform_restore(backup_path, restore_to)?;
         }
-        Commands::Sync => match config {
+        Commands::Sync { all } => match config {
             None => {
                 info!("config.toml 설정파일이 없습니다.");
                 exit(0);
             }
             Some(config_info) => {
-                remote_sync(config_info)?;
+                remote_sync(config_info, all)?;
             }
         },
     }

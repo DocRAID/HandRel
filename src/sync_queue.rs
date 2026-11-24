@@ -179,6 +179,7 @@ impl ActionQueue {
 pub(crate) fn is_internal_path(path: &Path) -> bool {
     match path.file_name().and_then(|name| name.to_str()) {
         Some(JOURNAL | LOCK | ".filedrust-sync-queue.tmp") => true,
+        Some(name) if name.starts_with(".filedrust-download-") && name.ends_with(".tmp") => true,
         Some("fileDRust.log") => {
             std::env::current_dir().is_ok_and(|cwd| path == cwd.join("log/fileDRust.log"))
         }

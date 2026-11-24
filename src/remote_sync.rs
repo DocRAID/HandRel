@@ -1,11 +1,11 @@
 use crate::configure::Config;
 use crate::sync_queue::{is_internal_path, ActionQueue};
-use crate::util::{normalize_abs, RemoteSync};
+use crate::util::{calculate_hash, normalize_abs, validate_local_path, PathState, RemoteSync};
 use log::{error, info, trace, warn};
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -43,22 +43,90 @@ struct PendingRename {
     deadline: Instant,
 }
 
-pub fn remote_sync(config: Config) -> std::io::Result<()> {
+pub fn remote_sync(config: Config, all: bool) -> std::io::Result<()> {
     let running = Arc::new(AtomicBool::new(true));
+    let initial_phase = Arc::new(AtomicBool::new(all));
     {
         let running = Arc::clone(&running);
-        ctrlc::set_handler(move || running.store(false, Ordering::SeqCst))
-            .map_err(std::io::Error::other)?;
+        let initial_phase = Arc::clone(&initial_phase);
+        ctrlc::set_handler(move || {
+            if initial_phase.load(Ordering::SeqCst) {
+                // A blocking stdin prompt cannot participate in graceful watcher shutdown.
+                std::process::exit(130);
+            }
+            running.store(false, Ordering::SeqCst);
+        })
+        .map_err(std::io::Error::other)?;
     }
     let delete_delay = config
         .source
         .pending_delete_delay()
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
-    let queue = Arc::new(Mutex::new(ActionQueue::open(&config)?));
+    let queue = ActionQueue::open(&config)?;
+    if all && queue.front().is_some() {
+        return Err(std::io::Error::other(
+            "sync --all requires an empty pending journal; run ordinary sync first to resolve queued actions",
+        ));
+    }
+    let queue = Arc::new(Mutex::new(queue));
+    let roots = listen_paths(&config)
+        .into_iter()
+        .map(|path| {
+            if all {
+                validate_local_path(&path)
+            } else {
+                Ok(path)
+            }
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut remote = RemoteSync::new(config.clone());
+    if all {
+        remote.connect().map_err(|err| {
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, err.to_string())
+        })?;
+    }
+    let (action_sender, action_receiver) = mpsc::channel();
+    let (ready_sender, ready_receiver) = mpsc::channel();
+    let source = Arc::new(config.source.clone());
+    let mut listeners = Vec::new();
+    for dir in &roots {
+        let dir = dir.clone();
+        let sender = action_sender.clone();
+        let ready = all.then(|| ready_sender.clone());
+        let source = Arc::clone(&source);
+        let running = Arc::clone(&running);
+        listeners.push(thread::spawn(move || {
+            watch_loop(sender, dir, source, running, ready)
+        }));
+    }
+    drop(action_sender);
+    drop(ready_sender);
+    let initial_result = if all {
+        (|| {
+            for _ in &roots {
+                ready_receiver
+                    .recv()
+                    .map_err(|_| std::io::Error::other("watcher stopped before registration"))??;
+            }
+            crate::full_sync::run(&remote, &roots, &config.source)
+        })()
+    } else {
+        Ok(BTreeMap::new())
+    };
+    let mut synchronized = match initial_result {
+        Ok(synchronized) => synchronized,
+        Err(err) => {
+            running.store(false, Ordering::SeqCst);
+            for listener in listeners {
+                let _ = listener.join();
+            }
+            return Err(err);
+        }
+    };
+    initial_phase.store(false, Ordering::SeqCst);
     let (wake_sender, wake_receiver) = mpsc::channel();
     let worker_queue = Arc::clone(&queue);
     let worker_running = Arc::clone(&running);
-    let remote = RemoteSync::new(config.clone());
     let worker = thread::spawn(move || {
         let result = apply_queue(remote, worker_queue, wake_receiver);
         if result.is_err() {
@@ -66,18 +134,6 @@ pub fn remote_sync(config: Config) -> std::io::Result<()> {
         }
         result
     });
-    let (action_sender, action_receiver) = mpsc::channel();
-    let source = Arc::new(config.source.clone());
-    let mut listeners = Vec::new();
-    for dir in listen_paths(&config) {
-        let sender = action_sender.clone();
-        let source = Arc::clone(&source);
-        let running = Arc::clone(&running);
-        listeners.push(thread::spawn(move || {
-            watch_loop(sender, dir, source, running)
-        }));
-    }
-    drop(action_sender);
     let mut controller = Controller {
         queue,
         wake_sender,
@@ -91,6 +147,14 @@ pub fn remote_sync(config: Config) -> std::io::Result<()> {
         untracked_from: None,
         running,
     };
+    if all {
+        for action in action_receiver.try_iter() {
+            if !suppress_initial_action(&action, &mut synchronized) {
+                controller.ingest(action);
+            }
+        }
+    }
+    drop(synchronized);
     while controller.running.load(Ordering::SeqCst) {
         match action_receiver.recv_timeout(controller.next_wait()) {
             Ok(action) => controller.ingest(action),
@@ -119,6 +183,45 @@ pub fn remote_sync(config: Config) -> std::io::Result<()> {
     result?;
     info!("remote sync stopped; unapplied actions remain in the journal");
     Ok(())
+}
+
+fn suppress_initial_action(
+    action: &FileAction,
+    synchronized: &mut BTreeMap<PathBuf, PathState>,
+) -> bool {
+    let suppressible = matches!(
+        action.act,
+        ActionDetermine::CreateFile
+            | ActionDetermine::CreateDir
+            | ActionDetermine::ModifyFile
+            | ActionDetermine::FileReady
+    );
+    if suppressible {
+        if let Some(expected) = synchronized.get(&action.path) {
+            let matches = validate_local_path(&action.path)
+                .and_then(|path| std::fs::symlink_metadata(&path).map(|metadata| (path, metadata)))
+                .and_then(|(path, metadata)| match expected {
+                    PathState::Directory => Ok(metadata.is_dir()),
+                    PathState::File(hash) if metadata.is_file() => {
+                        calculate_hash(&path).map(|actual| actual == *hash)
+                    }
+                    PathState::File(_) => Ok(false),
+                })
+                .unwrap_or(false);
+            if matches {
+                return true;
+            }
+        }
+    }
+    // A delete/rename followed by recreation must not suppress the required replacement.
+    synchronized.retain(|path, _| {
+        !path.starts_with(&action.path)
+            && !action
+                .dest
+                .as_ref()
+                .is_some_and(|dest| path.starts_with(dest))
+    });
+    false
 }
 
 struct Controller {
@@ -603,11 +706,19 @@ fn watch_loop(
     path: PathBuf,
     config: Arc<crate::configure::SourceConfig>,
     running: Arc<AtomicBool>,
+    mut ready: Option<Sender<std::io::Result<PathBuf>>>,
 ) {
     let mut known = HashSet::new();
     let mut recovering = false;
+    let full = ready.is_some();
     while running.load(Ordering::SeqCst) {
-        if let Err(err) = listener(&sender, &path, &config, &running, &mut known, recovering) {
+        if let Err(err) = listener(
+            &sender, &path, &config, &running, &mut known, recovering, full, &mut ready,
+        ) {
+            if let Some(ready) = ready.take() {
+                let _ = ready.send(Err(std::io::Error::other(err.to_string())));
+                return;
+            }
             error!("watcher on {} will restart: {err}", path.display());
             recovering = true;
             for _ in 0..4 {
@@ -677,24 +788,53 @@ fn listener(
     running: &AtomicBool,
     known: &mut HashSet<PathBuf>,
     recovering: bool,
+    full: bool,
+    ready: &mut Option<Sender<std::io::Result<PathBuf>>>,
 ) -> notify::Result<()> {
-    if !path.exists() {
-        std::fs::create_dir_all(path)?;
+    let root = if full {
+        validate_local_path(path)?
+    } else {
+        if !path.exists() {
+            std::fs::create_dir_all(path)?;
+        }
+        path.canonicalize()?
+    };
+    // Missing roots are observed through their existing ancestor, never pre-created.
+    let mut watch_path = root.clone();
+    if full && watch_path.is_file() {
+        watch_path.pop();
     }
-    let watch_path = path.canonicalize()?;
+    while !watch_path.exists() {
+        if !watch_path.pop() {
+            return Err(notify::Error::generic("no existing watcher ancestor"));
+        }
+    }
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(tx)?;
     watcher.watch(&watch_path, RecursiveMode::Recursive)?;
-    let current = scan_paths(&watch_path)?;
-    if recovering {
+    let mut current = if root.exists() {
+        scan_paths(&root)?
+    } else {
+        HashSet::new()
+    };
+    if full && root.exists() {
+        current.insert(root.clone());
+    }
+    if recovering && root.exists() {
         sender
             .send(FileAction {
-                act: ActionDetermine::CreateDir,
-                path: watch_path.clone(),
+                act: if root.is_dir() {
+                    ActionDetermine::CreateDir
+                } else {
+                    ActionDetermine::CreateFile
+                },
+                path: root.clone(),
                 dest: None,
                 tracker: None,
             })
             .map_err(|_| notify::Error::generic("sync controller stopped"))?;
+    }
+    if recovering {
         for action in recovery_actions(known, &current, config) {
             sender
                 .send(action)
@@ -703,6 +843,11 @@ fn listener(
     }
     *known = current;
     info!("watching {}", watch_path.display());
+    if let Some(ready) = ready.take() {
+        ready
+            .send(Ok(root.clone()))
+            .map_err(|_| notify::Error::generic("sync startup stopped"))?;
+    }
     while running.load(Ordering::SeqCst) {
         let mut event = match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(event) => event?,
@@ -721,7 +866,41 @@ fn listener(
                 "watch events were lost; rescan required",
             ));
         }
-        event.paths.retain(|path| !is_internal_path(path));
+        if full {
+            if event
+                .paths
+                .iter()
+                .any(|path| path != &root && root.starts_with(path))
+            {
+                return Err(notify::Error::generic(
+                    "watched root ancestor changed; rescan required",
+                ));
+            }
+            let included = |path: &Path| path.starts_with(&root) && !is_internal_path(path);
+            if event.paths.len() >= 2
+                && matches!(
+                    event.kind,
+                    EventKind::Modify(ModifyKind::Name(RenameMode::Both | RenameMode::Any))
+                )
+            {
+                match (included(&event.paths[0]), included(&event.paths[1])) {
+                    (true, false) => {
+                        event.kind = EventKind::Modify(ModifyKind::Name(RenameMode::From));
+                    }
+                    (false, true) => {
+                        event.kind = if is_internal_path(&event.paths[0]) {
+                            EventKind::Create(notify::event::CreateKind::Any)
+                        } else {
+                            EventKind::Modify(ModifyKind::Name(RenameMode::To))
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            event.paths.retain(|path| included(path));
+        } else {
+            event.paths.retain(|path| !is_internal_path(path));
+        }
         if matches!(event.kind, EventKind::Remove(_)) {
             for removed in &event.paths {
                 known.retain(|path| !path.starts_with(removed));
@@ -898,7 +1077,7 @@ fn actions_from_event(event: Event, config: &crate::configure::SourceConfig) -> 
     }
 }
 
-fn is_temp_path(path: &Path) -> bool {
+pub(crate) fn is_temp_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
@@ -1004,5 +1183,58 @@ mod tests {
             .iter()
             .any(|action| action.act == ActionDetermine::Remove));
         assert!(actions.iter().any(|action| action.path == temporary));
+    }
+
+    #[test]
+    fn initial_buffer_only_suppresses_unchanged_content_and_preserves_recreation() {
+        use super::{calculate_hash, suppress_initial_action, FileAction, PathState};
+        use std::collections::BTreeMap;
+
+        let directory = std::env::temp_dir().join(format!(
+            "filedrust-initial-buffer-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("file");
+        std::fs::write(&path, b"original").unwrap();
+        let state = PathState::File(calculate_hash(&path).unwrap());
+        let mut synchronized = BTreeMap::from([(path.clone(), state.clone())]);
+        let mut action = FileAction {
+            act: ActionDetermine::CreateFile,
+            path: path.clone(),
+            dest: None,
+            tracker: None,
+        };
+        assert!(suppress_initial_action(&action, &mut synchronized));
+
+        std::fs::write(&path, b"concurrent edit").unwrap();
+        assert!(!suppress_initial_action(&action, &mut synchronized));
+        assert!(synchronized.is_empty());
+
+        std::fs::write(&path, b"original").unwrap();
+        synchronized.insert(path.clone(), state.clone());
+        action.act = ActionDetermine::Remove;
+        assert!(!suppress_initial_action(&action, &mut synchronized));
+        action.act = ActionDetermine::CreateFile;
+        assert!(!suppress_initial_action(&action, &mut synchronized));
+
+        synchronized.insert(path.clone(), state);
+        action.act = ActionDetermine::RenameFile;
+        action.path = directory.join("previous-name");
+        action.dest = Some(path.clone());
+        assert!(!suppress_initial_action(&action, &mut synchronized));
+        assert!(synchronized.is_empty());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        synchronized.insert(path.clone(), PathState::File("not-a-directory".into()));
+        action.act = ActionDetermine::CreateDir;
+        action.path = path;
+        action.dest = None;
+        assert!(!suppress_initial_action(&action, &mut synchronized));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
