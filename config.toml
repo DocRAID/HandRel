@@ -2,15 +2,17 @@
 working_dir = "./"
 reflect_temporary_file = false
 reflect_delete = false
-pending_delete_time = ""
+pending_delete_time = ""  # empty = immediate; "30s" / "5m" / "1h" (bare number = minutes)
 path_list = ["./TEMP"]
 
 [target]
-target_ssh_key = ""
+target_working_dir = "/home/ubuntu/test"
 target_ip = ""
 target_user = ""
+# ---  Select one of the two authentication methods.  ---
 target_password = ""
-target_working_dir = ""
+target_ssh_key = "" # must include the full file path.
+
 
 [system]
 applier_thread = 3
