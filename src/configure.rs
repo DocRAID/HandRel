@@ -1,5 +1,6 @@
 use log::trace;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::option::Option;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -43,7 +44,7 @@ pub struct TargetConfig {
 
 pub enum TargetAuthentication<'a> {
     Password(&'a str),
-    PrivateKey(&'a Path),
+    PrivateKey(Cow<'a, Path>),
 }
 
 impl TargetConfig {
@@ -61,7 +62,21 @@ impl TargetConfig {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            return Ok(TargetAuthentication::PrivateKey(Path::new(key)));
+            let path = Path::new(key);
+            let path = if let Ok(relative) = path.strip_prefix("~") {
+                let home = env::var_os("HOME")
+                    .filter(|home| !home.is_empty())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "target_ssh_key의 ~ 경로를 확장할 수 없습니다: HOME이 설정되지 않았습니다.",
+                        )
+                    })?;
+                Cow::Owned(PathBuf::from(home).join(relative))
+            } else {
+                Cow::Borrowed(path)
+            };
+            return Ok(TargetAuthentication::PrivateKey(path));
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -238,7 +253,7 @@ mod tests {
                 toml::from_str(&format!("{password}\ntarget_ssh_key = './test-key'")).unwrap();
             match target.authentication().unwrap() {
                 super::TargetAuthentication::PrivateKey(path) => {
-                    assert_eq!(path, std::path::Path::new("./test-key"))
+                    assert_eq!(path.as_ref(), std::path::Path::new("./test-key"))
                 }
                 super::TargetAuthentication::Password(_) => {
                     panic!("expected private-key authentication")
@@ -250,6 +265,51 @@ mod tests {
             target.authentication().unwrap(),
             super::TargetAuthentication::Password("password")
         ));
+    }
+
+    #[test]
+    fn private_key_expands_current_home() {
+        let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+        for (key, suffix) in [
+            ("~", ""),
+            ("~/", ""),
+            ("~/.ssh/id_ed25519", ".ssh/id_ed25519"),
+            ("~//.ssh/id_ed25519", ".ssh/id_ed25519"),
+        ] {
+            let target: super::TargetConfig =
+                toml::from_str(&format!("target_ssh_key = '{key}'")).unwrap();
+            match (target.authentication(), home.as_ref()) {
+                (Ok(super::TargetAuthentication::PrivateKey(path)), Some(home)) => {
+                    assert_eq!(path.as_ref(), std::path::PathBuf::from(home).join(suffix));
+                }
+                (Err(err), None) => {
+                    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+                }
+                _ => panic!("expected home expansion or an error when HOME is missing"),
+            }
+        }
+    }
+
+    #[test]
+    fn private_key_preserves_other_paths() {
+        for key in [
+            "/tmp/test-key",
+            "./test-key",
+            "~other/.ssh/id_ed25519",
+            "./~/.ssh/id_ed25519",
+            "$HOME/.ssh/id_ed25519",
+        ] {
+            let target: super::TargetConfig =
+                toml::from_str(&format!("target_ssh_key = '{key}'")).unwrap();
+            match target.authentication().unwrap() {
+                super::TargetAuthentication::PrivateKey(path) => {
+                    assert_eq!(path.as_ref(), std::path::Path::new(key));
+                }
+                super::TargetAuthentication::Password(_) => {
+                    panic!("expected private-key authentication");
+                }
+            }
+        }
     }
 
     #[test]

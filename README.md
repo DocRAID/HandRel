@@ -1,90 +1,95 @@
-# fileDRust - 다목적 백업 도구
+# fileDRust
 
-Rust로 작성된 로컬 백업·복원 및 로컬 → 원격 실시간 동기화 CLI입니다.
+로컬 백업·복원 및 SSH 기반 FTP 원격 동기화 CLI.
 
-## 로컬 백업·복원
+## Feature
 
-```sh
-cargo run --locked -- backup --source ./source --targets ./backup1 ./backup2
-cargo run --locked -- restore --backup-path ./backup1 --restore-to ./recovered
-```
+- 여러 로컬 경로에 백업하고 SHA-256으로 파일 검증
+- 백업 manifest를 이용한 검증 복원, 빈 디렉토리 보존
+- 로컬 파일을 원격 서버에 실시간 동기화
+- 로컬·원격 전체 비교 후 업로드 또는 다운로드
+- 실패한 전송 기록 및 재시작 후 재시도
 
-- 각 백업 루트의 `.filedrust-manifest.json`에 상대 경로와 SHA-256을 저장합니다.
-- 백업 복사본을 검증하고, 복원은 manifest와 모든 백업 파일을 검증한 뒤 시작합니다.
-- 파일은 같은 디렉토리의 임시 파일에서 검증을 마친 뒤 교체합니다. 전체 백업·복원이 하나의 트랜잭션인 것은 아닙니다.
-- 빈 디렉토리를 보존합니다. 심볼릭 링크·특수파일·UTF-8이 아닌 상대 경로와 원본·대상 경로 중첩은 거부합니다.
-- manifest가 없는 이전 백업은 검증 복원을 지원하지 않습니다. 원본에서 다시 백업해야 합니다.
-- manifest는 서명되지 않으며, 악의적인 동시 파일시스템 변경을 방어하는 스냅샷 기능은 없습니다.
-- 파일 내용·디렉토리 구조를 다루며 버전 이력·증분 백업·소유권·ACL 보존 기능은 없습니다.
+## Setting-Guide
 
-### 기본 백업 설정
+> 로컬 백업·복원만 쓴다면 경로를 CLI 인자로 지정해 설정 없이 사용할 수 있습니다.
 
-실행 디렉토리의 `config.toml`에 선택적 `[backup]`을 지정하면 인자 없이 백업할 수 있습니다.
-기존 `[source]`, `[target]`, `[system]` 테이블도 필요합니다.
+원격 동기화나 저장된 백업 설정을 사용하기 위해 실행 디렉토리의 `config.toml`을 수정합니다.
+
+- 원격 동기화 필수 : `[source]`, `[target]`, `[system]`
+- 로컬 백업 설정 :  `[backup]`
 
 ```toml
+# Example config.toml
+
+[source]
+working_dir = "/home/user"              # 기본 경로
+path_list = ["./data"]                  # 감시 대상 (working_dir의 상대 경로로 기입이 가능하며 여러 파일을 지정할 수 있습니다.
+reflect_temporary_file = false          # 임시 파일 & 스왑 파일 감시 여부
+reflect_delete = false                  # 로컬 삭제 파일, 원격 삭제 여부
+pending_delete_time = "1h"              # (reflect_delete = true 시)원격 삭제 반영까지 유예 시간
+
+[target]
+target_ip = "192.168.~.~"               # 원격 서버 주소
+target_user = "backup"                  # ssh/ftp 인증 유저
+target_password = "password"            # 옵션 1 : password 인증
+target_ssh_key = "~/.ssh/id_ed12345"    # 옵션 2 : ssh key 인증
+target_working_dir = "/home/backup/files"   # 원격 동기화 위치
+
+[system]
+applier_thread = 3                      # 병렬 처리 스레드 수
+
 [backup]
-source = "./TEMP"
+source = "./source"
 targets = ["./backup1", "./backup2"]
 ```
 
-```sh
-cargo run --locked -- backup
-cargo run --locked -- backup --source ./other
-cargo run --locked -- backup --targets ./other-backup
-```
+- `pending_delete_time`: 빈 값은 즉시, `30s`·`5m`·`1h` 사용 가능. 단위 없는 숫자는 분
+- `applier_thread`: 로컬 백업 워커 수. 원격 전송은 단일 워커
+- `target_password` & `target_ssh_key` : 로그인 옵션 택1, 비밀번호가 있으면 키보다 우선하며, 실패해도 키 인증으로 전환하지 않습니다.
 
-CLI 인자는 원본과 대상 설정을 각각 덮어씁니다. 대상 목록은 병합하지 않습니다.
-상대 경로는 실행 디렉토리 기준이며, 최종 원본·대상이 없으면 오류로 종료합니다.
+대상 서버는 GNU 호환 `mv`, `fsync@openssh.com` 지원이 필요합니다.
 
-## 실시간 원격 동기화
+## Detail-Useage
 
-```sh
-cargo run --locked -- sync
-```
-
-실행 디렉토리의 `config.toml`에서 `[source]`, `[target]`, `[system]`을 읽습니다.
-옵션 없는 `sync`는 시작 이후의 로컬 파일 이벤트만 원격에 반영합니다. 지속적인 양방향 동기화는 하지 않습니다.
-`reflect_delete`는 삭제 반영, `reflect_temporary_file`은 에디터 임시 파일 반영을 제어합니다.
-`pending_delete_time`은 삭제 지연이며 빈 값은 즉시, 단위 없는 숫자는 분입니다. `30s`, `5m`, `1h`처럼 지정할 수 있습니다.
-
-### 최초 전체 비교·동기화
+### 로컬 백업·복원
 
 ```sh
-cargo run --locked -- sync --all
-cargo run --locked -- sync -a
+cargo run backup --source ./data --targets ./backup1 ./backup2
+cargo run restore --backup-path ./backup1 --restore-to ./recovered
 ```
 
-- `source.working_dir`와 `source.path_list`의 감시 범위를 원격 `target_working_dir`의 대응 경로와 비교합니다. 범위 밖의 파일, 내부 작업 파일, 설정상 제외된 임시 파일·디렉토리는 처리하지 않습니다.
-- SHA-256으로 비교하여 `contents differ`(내용 다름), `source only`, `target only` 목록을 출력합니다. 동일 파일은 전송하지 않습니다. 원격 파일도 SFTP로 읽어 해시를 계산하므로 비교에 네트워크 읽기가 발생합니다.
-- 차이가 있으면 `1 source [Enter], 2 target, 3 skip`을 선택합니다. Enter는 source 기준 업로드, 2는 target 기준 다운로드입니다. 3은 전체 동기화만 생략하고 기존 감시를 시작합니다. 차이가 없으면 선택 없이 감시를 시작합니다. 입력 EOF는 승인으로 취급하지 않고 오류로 종료합니다.
-- 최초 전체 동기화는 생성·갱신만 하며 **반대편에만 있는 파일은 삭제하지 않습니다.** 이후 감시 중 삭제 반영은 기존 `reflect_delete` 설정을 따릅니다.
-- 어느 기준을 선택해도 완료 후에는 **source → target 단방향 감시**로 전환합니다. 비교 전 감시를 등록하고 초기 처리 중 이벤트를 버퍼링합니다.
-- 미완료 전송 큐가 있으면 `--all`을 거부합니다. 먼저 옵션 없는 `sync`로 기존 작업을 해결한 뒤 다시 실행하세요. 비교·전송 오류와 파일/디렉토리 타입 충돌은 오류로 중단하며 감시 전환으로 숨기지 않습니다.
-- 전송할 파일과 덮어쓸 대상의 변경을 다시 확인하고 임시 파일의 해시를 검증한 뒤 파일 단위로 교체합니다. 심볼릭 링크·특수파일은 거부합니다. 검증과 교체 사이의 악의적인 동시 변경까지 방어하는 스냅샷이나 전체 작업 롤백은 없습니다.
-- 최초 비교·선택·전송 중 Ctrl-C는 종료 코드 130으로 즉시 종료합니다. 이미 완료한 파일과 임시 파일이 남을 수 있습니다. 감시 전환 후에는 기존의 정상 종료 처리를 사용합니다.
+`[backup]`을 설정했다면 `cargo run backup`만 실행해도 됩니다.
+`--source`와 `--targets`는 해당 기본값을 각각 덮어쓰며, 대상 목록은 병합하지 않습니다.
 
-### 원격 전송 안전성
+백업 루트의 `.filedrust-manifest.json`은 복원에 필요합니다.
+manifest가 없는 이전 백업은 원본에서 다시 백업해야 합니다.
+심볼릭 링크·특수파일·UTF-8이 아닌 상대 경로와 원본·대상 경로 중첩은 지원하지 않습니다.
 
-- `target_password`가 비어 있지 않으면 비밀번호 인증을 우선합니다. 공란·공백만 있는 값·누락이면 `target_ssh_key`에 지정한 SSH 개인 키 파일로 인증합니다. 비밀번호 인증 실패 시 키 인증으로 자동 전환하지는 않습니다.
-- `target_ssh_key`는 키 내용이나 `.pub` 파일이 아닌 개인 키 파일 경로입니다. 상대 경로는 실행 디렉토리 기준이며 `~`는 자동 확장하지 않습니다. 현재 별도 키 암호 입력은 지원하지 않으므로 암호 없는 키가 필요하며 개인 키 파일의 접근 권한을 제한하세요.
-- 두 인증 항목이 모두 공란·누락이면 파일 이벤트를 기다리지 않고 `sync` 시작 시 오류로 종료합니다. 키 경로·비밀번호는 작업 기록에 저장하지 않습니다.
-- `$HOME/.ssh/known_hosts`는 로그인용 개인 키가 아니라 서버 신원을 확인하는 목록입니다. 두 인증 방식 모두 로그인 전에 검증하며 미등록·변경된 서버 키는 거부합니다. 서버 키 지문을 별도 신뢰 경로로 확인한 뒤 등록하세요.
-- 로그의 `SSH server identity verification failed`는 로그인을 아직 시도하지 않은 단계의 실패입니다. `SSH password authentication failed`와 `SSH private-key authentication failed`는 서버 키 검증 후 해당 로그인 방식이 실패한 경우입니다. 비밀번호·개인 키 내용은 로그에 출력하지 않습니다.
-- 업로드는 권한 `0600`의 임시 파일에 쓰고 SFTP fsync·close를 완료한 뒤 SSH 명령 `mv -fT --`로 교체합니다.
-- 원격 서버는 SSH 명령 실행, GNU 호환 `mv`, `fsync@openssh.com`을 지원해야 합니다. 지원하지 않으면 오류이며 기존 파일에 직접 쓰는 대체 경로는 없습니다.
-- 원격 삭제는 심볼릭 링크 자체를 지우며 링크가 가리키는 디렉토리를 재귀 탐색하지 않습니다.
+### 원격 동기화
 
-### 실패 작업과 감시 복구
+```sh
+# 실행 이후의 변경만 반영
+cargo run sync
 
-- 전송할 작업은 실행 디렉토리의 `.filedrust-sync-queue.json`에 기록한 뒤 처리합니다. 실패하면 재접속 후 한 번 재시도하고, 계속 실패하면 기록을 유지하며 5초 간격으로 재시도합니다.
-- 재시작하면 미완료 작업을 순서대로 재생합니다. 같은 작업이 다시 실행될 수 있으며, 파일 내용은 기록 시점이 아닌 재시도 시점의 로컬 내용입니다. 이미 사라진 로컬 파일의 업로드는 건너뜁니다.
-- 원본·원격 대상이 다른 미완료 기록, 손상된 기록, 같은 실행 디렉토리의 동시 sync 실행은 거부합니다. 기록에는 비밀번호를 저장하지 않지만 파일 경로가 포함됩니다. 미완료 기록을 삭제하면 해당 작업을 잃습니다.
-- 감시 오류·이벤트 유실 신호·감시 디렉토리 소실 후 감시를 재등록합니다. 복구 시 현재 파일을 재전송하고, `reflect_delete`가 켜져 있으면 알고 있던 누락 경로를 삭제 대상으로 등록합니다.
-- journal·lock·실행 로그는 감시에서 제외합니다. 정상 종료 시 삭제 대기의 남은 지연도 기록하며, 종료 때문에 삭제를 앞당기지 않습니다.
-- 디바운스·삭제 지연 상태는 실행 중 메모리에 있으므로 강제 종료 시 아직 전송 큐에 들어가지 않은 이벤트는 유실될 수 있습니다. 프로세스 중단 기간 전체를 재탐색하는 기능은 없습니다.
-- 전송은 순서를 보존하는 단일 워커입니다. `[system].applier_thread`는 로컬 백업 워커 수에 적용됩니다. 앞 작업 실패나 재시작 후 지연 삭제 대기는 뒤 작업도 지연시킵니다.
+# 기존 파일을 먼저 비교한 뒤 감시 시작 (-a도 동일)
+cargo run sync --all
+```
 
-파일 잠금을 위해 Rust 1.89 이상이 필요합니다.
+`--all`은 감시 범위 안의 파일을 SHA-256으로 비교합니다.
+차이가 있으면 `1 source [Enter]`로 업로드, `2 target`으로 다운로드,
+`3 skip`으로 전체 동기화를 생략합니다. 한쪽에만 있는 파일은 삭제하지 않습니다.
+어느 쪽을 선택해도 이후 감시는 **로컬 → 원격 단방향**입니다.
 
-백업·복원은 기존 파일을 교체하고, 삭제 반영을 켠 동기화는 원격 디렉토리를 재귀 삭제할 수 있습니다. 실제 데이터 대신 별도 시험 경로에서 먼저 확인하세요.
+미완료 작업은 `.filedrust-sync-queue.json`에 남고 재시작 시 재시도합니다.
+재시도는 기록 당시가 아닌 현재 로컬 파일을 전송합니다.
+강제 종료 직전의 미기록 이벤트나 중단 중 변경은 자동 복구되지 않으므로 `--all`로 다시 비교하세요.
+
+
+## Planned-Development
+
+현재 미지원 기능 중 개선 후보입니다.
+
+- 증분 백업과 버전 이력
+- 프로세스 중단 중 발생한 변경 자동 탐색
+- 암호가 설정된 SSH 개인 키 지원

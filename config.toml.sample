@@ -1,0 +1,22 @@
+[source]
+working_dir = "/home/user"
+path_list = ["./dir"]
+reflect_temporary_file = false
+reflect_delete = false
+pending_delete_time = ""        # empty = immediate; "30s" / "5m" / "1h" (bare number = minutes)
+
+[target]
+target_ip = "192.168.xxx.xxx"
+target_user = "backup"
+target_working_dir = "/home/backup/backup"
+# ---  Select one of the two authentication methods.  ---
+target_password = "password"
+target_ssh_key = ""     # private key file path; supports ~/.ssh/id_ed*****
+
+
+[system]
+applier_thread = 3
+
+[backup]
+source = "./source"
+targets = ["./target1", "./target2"]

@@ -429,7 +429,7 @@ fn authenticate(
             "target_password",
         ),
         TargetAuthentication::PrivateKey(key) => (
-            session.userauth_pubkey_file(user, None, key, None),
+            session.userauth_pubkey_file(user, None, key.as_ref(), None),
             "private-key",
             "target_ssh_key",
         ),

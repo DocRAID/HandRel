@@ -5,3 +5,4 @@
 /.filedrust-sync-queue.json
 /.filedrust-sync-queue.tmp
 /.filedrust-sync.lock
+config.toml
