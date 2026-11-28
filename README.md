@@ -57,6 +57,7 @@ targets = ["./backup1", "./backup2"]
 - `target_password` & `target_ssh_key` : 로그인 옵션 택1, 비밀번호가 있으면 키보다 우선하며, 실패해도 키 인증으로 전환하지 않습니다.
 
 대상 서버는 OpenSSH `posix-rename@openssh.com`, `fsync@openssh.com` 지원이 필요합니다. 로컬 게시도 OS sync/write-through 실패 시 성공으로 처리하지 않습니다.
+SSH 포트와 서버 신뢰 파일은 `target_port`, `target_known_hosts`로 지정할 수 있습니다(기본 22, 현재 사용자 홈의 `.ssh/known_hosts`).
 
 ## Detail-Useage
 

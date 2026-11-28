@@ -39,21 +39,23 @@ pub struct TargetConfig {
     pub target_password: Option<String>,    //target connection password
     pub target_ssh_key: Option<String>,     // SSH private key file path
     pub target_working_dir: Option<String>, // Working directory
+    pub target_port: Option<u16>,
+    pub target_known_hosts: Option<PathBuf>,
 }
 
-pub enum TargetAuthentication<'a> {
+pub enum SshAuthentication<'a> {
     Password(&'a str),
     PrivateKey(Cow<'a, Path>),
 }
 
 impl TargetConfig {
-    pub fn authentication(&self) -> io::Result<TargetAuthentication<'_>> {
+    pub fn authentication(&self) -> io::Result<SshAuthentication<'_>> {
         if let Some(password) = self
             .target_password
             .as_deref()
             .filter(|value| !value.trim().is_empty())
         {
-            return Ok(TargetAuthentication::Password(password));
+            return Ok(SshAuthentication::Password(password));
         }
         if let Some(key) = self
             .target_ssh_key
@@ -67,7 +69,7 @@ impl TargetConfig {
             } else {
                 Cow::Borrowed(path)
             };
-            return Ok(TargetAuthentication::PrivateKey(path));
+            return Ok(SshAuthentication::PrivateKey(path));
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -232,7 +234,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             target.authentication().unwrap(),
-            super::TargetAuthentication::Password(" password with spaces ")
+            super::SshAuthentication::Password(" password with spaces ")
         ));
     }
 
@@ -242,10 +244,10 @@ mod tests {
             let target: super::TargetConfig =
                 toml::from_str(&format!("{password}\ntarget_ssh_key = './test-key'")).unwrap();
             match target.authentication().unwrap() {
-                super::TargetAuthentication::PrivateKey(path) => {
+                super::SshAuthentication::PrivateKey(path) => {
                     assert_eq!(path.as_ref(), std::path::Path::new("./test-key"))
                 }
-                super::TargetAuthentication::Password(_) => {
+                super::SshAuthentication::Password(_) => {
                     panic!("expected private-key authentication")
                 }
             }
@@ -253,7 +255,7 @@ mod tests {
         let target: super::TargetConfig = toml::from_str("target_password = 'password'").unwrap();
         assert!(matches!(
             target.authentication().unwrap(),
-            super::TargetAuthentication::Password("password")
+            super::SshAuthentication::Password("password")
         ));
     }
 
@@ -269,7 +271,7 @@ mod tests {
             let target: super::TargetConfig =
                 toml::from_str(&format!("target_ssh_key = '{key}'")).unwrap();
             match (target.authentication(), home.as_ref()) {
-                (Ok(super::TargetAuthentication::PrivateKey(path)), Some(home)) => {
+                (Ok(super::SshAuthentication::PrivateKey(path)), Some(home)) => {
                     assert_eq!(path.as_ref(), std::path::PathBuf::from(home).join(suffix));
                 }
                 (Err(err), None) => {
@@ -292,10 +294,10 @@ mod tests {
             let target: super::TargetConfig =
                 toml::from_str(&format!("target_ssh_key = '{key}'")).unwrap();
             match target.authentication().unwrap() {
-                super::TargetAuthentication::PrivateKey(path) => {
+                super::SshAuthentication::PrivateKey(path) => {
                     assert_eq!(path.as_ref(), std::path::Path::new(key));
                 }
-                super::TargetAuthentication::Password(_) => {
+                super::SshAuthentication::Password(_) => {
                     panic!("expected private-key authentication");
                 }
             }

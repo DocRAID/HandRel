@@ -1,20 +1,21 @@
 use log::LevelFilter;
-use log4rs::append::console::ConsoleAppender;
+use log4rs::append::console::{ConsoleAppender, Target};
 use log4rs::append::file::FileAppender;
 use log4rs::config::{Appender, Config, Root};
 use log4rs::encode::pattern::PatternEncoder;
 use log4rs::filter::threshold::ThresholdFilter;
 use std::path::PathBuf;
 
-pub fn log_init(path_buf: PathBuf) -> log4rs::Handle {
+pub fn log_init(path_buf: PathBuf) -> std::io::Result<log4rs::Handle> {
     let file_appender = FileAppender::builder()
         .encoder(Box::new(PatternEncoder::new(
             "{d(%Y-%m-%d %H:%M:%S)} [{l}] [{I}]: {m}{n}",
         )))
         .build(path_buf)
-        .expect("Failed to create file appender");
+        .map_err(std::io::Error::other)?;
 
-    let stdout = ConsoleAppender::builder()
+    let stderr = ConsoleAppender::builder()
+        .target(Target::Stderr)
         .encoder(Box::new(PatternEncoder::new("[{l}]:{m}{n}")))
         .build();
 
@@ -22,7 +23,7 @@ pub fn log_init(path_buf: PathBuf) -> log4rs::Handle {
 
     let console_appender = Appender::builder()
         .filter(Box::new(ThresholdFilter::new(LevelFilter::Info)))
-        .build("console", Box::new(stdout));
+        .build("console", Box::new(stderr));
 
     let config = Config::builder()
         .appender(file_appender)
@@ -33,7 +34,7 @@ pub fn log_init(path_buf: PathBuf) -> log4rs::Handle {
                 .appender("console")
                 .build(LevelFilter::Trace),
         )
-        .expect("Failed to build log config");
+        .map_err(std::io::Error::other)?;
 
-    log4rs::init_config(config).expect("Log initialization failed")
+    log4rs::init_config(config).map_err(std::io::Error::other)
 }

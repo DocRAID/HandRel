@@ -82,9 +82,19 @@ fn resolve_backup(
     Ok((source, targets))
 }
 
-fn main() -> io::Result<()> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> io::Result<()> {
     let cli = Cli::parse();
-    let _log_handle = log_init(r"log/fileDRust.log".parse().unwrap());
+    let _log_handle = log_init(PathBuf::from("log/fileDRust.log"))?;
     trace!(
         "=============== [ Start at : {}-{}-{} {}:{}:{} ] ================",
         Local::now().year(),

@@ -57,9 +57,9 @@ impl OpenSsh {
         fs::copy(root.join("client_key.pub"), root.join("authorized_keys")).unwrap();
         fs::set_permissions(root.join("authorized_keys"), fs::Permissions::from_mode(0o600)).unwrap();
         let host_key = fs::read_to_string(root.join("host_key.pub")).unwrap();
-        fs::write(root.join("known_hosts"), format!("127.0.0.1 {host_key}")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        fs::write(root.join("known_hosts"), format!("[127.0.0.1]:{} {host_key}", address.port())).unwrap();
         // StrictModes rejects /tmp's writable ancestor; the fixture itself is private (0700).
         fs::write(
             root.join("sshd_config"),
@@ -208,14 +208,20 @@ impl Drop for InterruptedProxy {
 }
 
 fn verify_posix_rename(root: &Path, server: &OpenSsh, user: &str, available: bool) {
-    let mut session = ssh2::Session::new().unwrap();
-    session.set_tcp_stream(TcpStream::connect_timeout(&server.address, Duration::from_secs(1)).unwrap());
-    session.set_timeout(5_000);
-    session.handshake().unwrap();
-    let mut hosts = session.known_hosts().unwrap();
-    hosts.read_file(&root.join("known_hosts"), ssh2::KnownHostFileKind::OpenSSH).unwrap();
-    assert!(matches!(hosts.check("127.0.0.1", session.host_key().unwrap().0), ssh2::CheckResult::Match));
-    session.userauth_pubkey_file(user, None, &root.join("client_key"), None).unwrap();
+    use crate::configure::SshAuthentication;
+    use crate::ssh::{connect, ConnectErrorKind, SshEndpoint};
+    let missing = root.join("missing-key");
+    let untrusted = connect(SshEndpoint {
+        host: "127.0.0.1", port: server.address.port(), user,
+        authentication: SshAuthentication::PrivateKey(missing.as_path().into()),
+        known_hosts: &root.join("missing-known-hosts"),
+    }).err().unwrap();
+    assert_eq!(untrusted.kind, ConnectErrorKind::HostTrust);
+    let session = connect(SshEndpoint {
+        host: "127.0.0.1", port: server.address.port(), user,
+        authentication: SshAuthentication::PrivateKey(root.join("client_key").into()),
+        known_hosts: &root.join("known_hosts"),
+    }).unwrap();
     let temporary = root.join("new '; touch injected; '.txt");
     let destination = root.join("old ' file.txt");
     fs::write(&temporary, b"new").unwrap();
@@ -288,16 +294,30 @@ fn run_recovery(root: &Path) {
             target_password: None,
             target_ssh_key: Some(root.join("client_key").to_str().unwrap().into()),
             target_working_dir: Some(destination.to_str().unwrap().into()),
+            target_port: Some(server.address.port()),
+            target_known_hosts: Some(root.join("known_hosts")),
         },
         system: SystemConfig { applier_thread: Some(1) },
         backup: None,
     };
+    {
+        let mut remote = RemoteSync::new(config.clone());
+        remote.connect().unwrap();
+        let hash = crate::util::calculate_hash(&local).unwrap();
+        assert!(remote.upload_file_verified(&local, &hash, None).is_err());
+        assert_eq!(fs::read(destination.join("payload")).unwrap(), old);
+        assert!(remote.download_file(&local, &hash, None).is_err());
+        assert_eq!(fs::read(&local).unwrap(), payload);
+    }
     let queue = Arc::new(Mutex::new(ActionQueue::open(&config).unwrap()));
     queue.lock().unwrap().push(
         FileAction { act: ActionDetermine::ModifyFile, path: local.clone(), dest: None, tracker: None },
         SystemTime::now(),
     ).unwrap();
     let mut proxy = InterruptedProxy::start(server.address, destination.clone());
+    let host_key = fs::read_to_string(root.join("host_key.pub")).unwrap();
+    fs::OpenOptions::new().append(true).open(root.join("known_hosts")).unwrap()
+        .write_all(format!("[127.0.0.1]:{} {host_key}", proxy.address.port()).as_bytes()).unwrap();
     let mut remote = RemoteSync::with_test_connection(
         config.clone(), proxy.address, root.join("known_hosts"),
     );

@@ -1,7 +1,100 @@
 use libssh2_sys as raw;
-use ssh2::Session;
+use ssh2::{CheckResult, KnownHostFileKind, KnownHosts, Session};
 use std::ffi::{c_char, c_int};
 use std::{io, ptr, slice};
+use crate::configure::SshAuthentication;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::time::Duration;
+
+pub struct SshEndpoint<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub user: &'a str,
+    pub authentication: SshAuthentication<'a>,
+    pub known_hosts: &'a Path,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectErrorKind {
+    Unavailable,
+    Authentication,
+    HostTrust,
+    Configuration,
+    Protocol,
+}
+
+#[derive(Debug)]
+pub struct ConnectError {
+    pub kind: ConnectErrorKind,
+    message: String,
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for ConnectError {}
+
+fn connection_error(kind: ConnectErrorKind, message: impl std::fmt::Display) -> ConnectError {
+    ConnectError { kind, message: message.to_string() }
+}
+
+pub fn connect(endpoint: SshEndpoint<'_>) -> Result<Session, ConnectError> {
+    use ConnectErrorKind::*;
+    if endpoint.host.is_empty() || endpoint.host.contains('\0') || endpoint.user.is_empty()
+        || endpoint.user.contains('\0') || endpoint.port == 0
+    {
+        return Err(connection_error(Configuration, "invalid SSH host, user or port"));
+    }
+    let addresses = (endpoint.host, endpoint.port).to_socket_addrs()
+        .map_err(|err| connection_error(Unavailable, err))?;
+    let mut last_error = io::Error::new(io::ErrorKind::NotFound, "no SSH address resolved");
+    let mut tcp = None;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
+            Ok(stream) => { tcp = Some(stream); break; }
+            Err(error) => last_error = error,
+        }
+    }
+    let tcp = tcp.ok_or_else(|| connection_error(Unavailable, last_error))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(30))).map_err(|err| connection_error(Unavailable, err))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(30))).map_err(|err| connection_error(Unavailable, err))?;
+    let mut session = Session::new().map_err(|err| connection_error(Protocol, err))?;
+    session.set_tcp_stream(tcp);
+    session.set_timeout(30_000);
+    session.handshake().map_err(|err| connection_error(Protocol, err))?;
+    log::info!("Verifying SSH server identity before sending credentials");
+    let trust_error = |error: String| connection_error(HostTrust,
+        format!("SSH server identity verification failed: {error}; login authentication was not attempted"));
+    let mut hosts = session.known_hosts().map_err(|err| trust_error(err.to_string()))?;
+    hosts.read_file(endpoint.known_hosts, KnownHostFileKind::OpenSSH).map_err(|err| {
+        trust_error(format!("cannot read {}: {err}; known_hosts is the server trust list, not a login key",
+            endpoint.known_hosts.display()))
+    })?;
+    let (key, _) = session.host_key().ok_or_else(|| trust_error("server did not provide a host key".into()))?;
+    check_known_host(&hosts, endpoint.host, endpoint.port, key).map_err(|err| trust_error(err.to_string()))?;
+    authenticate(&session, endpoint.user, endpoint.host, endpoint.authentication)
+        .map_err(|err| connection_error(Authentication, err))?;
+    session.set_keepalive(true, 30);
+    Ok(session)
+}
+
+pub(crate) fn check_known_host(hosts: &KnownHosts, host: &str, port: u16, key: &[u8]) -> io::Result<()> {
+    if host.contains('\0') || port == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid SSH host or port"));
+    }
+    let message = match hosts.check_port(host, port, key) {
+        CheckResult::Match => return Ok(()),
+        CheckResult::Mismatch => "SSH host key changed; verify known_hosts out of band",
+        CheckResult::NotFound => "SSH host is not in known_hosts; verify and register its key first",
+        CheckResult::Failure => "SSH host key verification failed",
+    };
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, message))
+}
+
 
 extern "C" {
     fn libssh2_sftp_posix_rename_ex(
@@ -92,6 +185,31 @@ unsafe fn session_error(
         ),
     )
 }
+fn authenticate(
+    session: &Session,
+    user: &str,
+    host: &str,
+    authentication: SshAuthentication<'_>,
+) -> io::Result<()> {
+    let (result, method, setting) = match authentication {
+        SshAuthentication::Password(password) => (
+            session.userauth_password(user, password),
+            "password",
+            "target_password",
+        ),
+        SshAuthentication::PrivateKey(key) => (
+            session.userauth_pubkey_file(user, None, key.as_ref(), None),
+            "private-key",
+            "target_ssh_key",
+        ),
+    };
+    result.map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("SSH {method} authentication failed for {user}@{host} using {setting}: {err}"),
+        )
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -113,5 +231,18 @@ mod tests {
         };
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
         assert!(error.to_string().contains("no fallback"));
+    }
+
+    #[test]
+    fn checks_actual_ports_and_ipv6_host_keys() {
+        let session = ssh2::Session::new().unwrap();
+        let mut hosts = session.known_hosts().unwrap();
+        for host in ["example.test", "::1"] {
+            assert!(super::check_known_host(&hosts, host, 2222, b"key").is_err());
+            hosts.add(&format!("[{host}]:2222"), b"key", "", ssh2::KnownHostKeyFormat::SshRsa).unwrap();
+            assert!(super::check_known_host(&hosts, host, 2222, b"key").is_ok());
+            assert!(super::check_known_host(&hosts, host, 22, b"key").is_err());
+            assert!(super::check_known_host(&hosts, host, 2222, b"changed").is_err());
+        }
     }
 }

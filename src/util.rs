@@ -1,14 +1,12 @@
-use crate::configure::{Config, TargetAuthentication};
+use crate::configure::Config;
 use log::info;
 use sha2::{Digest, Sha256};
-use ssh2::{CheckResult, KnownHostFileKind, KnownHosts, OpenFlags, OpenType, Session, Sftp};
+use ssh2::{OpenFlags, OpenType, Session, Sftp};
 use std::collections::BTreeMap;
-use std::env;
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use std::{fs, io, thread};
+use std::{env, fs, io, thread};
 
 static UPLOAD_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -54,15 +52,6 @@ impl RemoteSync {
         remote
     }
 
-    fn known_hosts_path(&self) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
-        #[cfg(test)]
-        if let Some((_, path)) = &self.test_connection {
-            return Ok(path.clone());
-        }
-        Ok(crate::platform::home_dir().map_err(|err| {
-            format!("SSH server identity verification failed: cannot locate native home: {err}; login authentication was not attempted")
-        })?.join(".ssh/known_hosts"))
-    }
 
     pub fn is_connected(&self) -> bool {
         self.session.is_some()
@@ -89,45 +78,24 @@ impl RemoteSync {
             "Target working directory",
         )?;
 
-        let addr = format!("{ip}:22")
-            .to_socket_addrs()?
-            .next()
-            .ok_or("failed to resolve target IP")?;
-        #[cfg(test)]
-        let addr = self.test_connection.as_ref().map_or(addr, |(address, _)| *address);
-        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
-        tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
-        tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
-
-        let mut session = Session::new()?;
-        session.set_tcp_stream(tcp);
-        session.set_timeout(30_000);
-        session.handshake()?;
-        let method = match &authentication {
-            TargetAuthentication::Password(_) => "password (target_password)",
-            TargetAuthentication::PrivateKey(_) => "SSH private key (target_ssh_key)",
+        let host = ip;
+        let port = target_config.target_port.unwrap_or(22);
+        let known_hosts = match &target_config.target_known_hosts {
+            Some(path) => crate::platform::expand_home(path)?,
+            None => crate::platform::home_dir()?.join(".ssh/known_hosts"),
         };
-        info!("SSH login method: {method}; verifying server identity before sending credentials");
-        let known_hosts = self.known_hosts_path()?;
-        let mut hosts = session.known_hosts().map_err(|err| {
-            format!("SSH server identity verification failed: {err}; login authentication was not attempted")
-        })?;
-        hosts.read_file(&known_hosts, KnownHostFileKind::OpenSSH).map_err(|err| {
-            format!(
-                "SSH server identity verification failed: cannot read {}: {err}; login authentication was not attempted. known_hosts is the server trust list, not a login key; verify the server fingerprint and register its key first",
-                known_hosts.display()
-            )
-        })?;
-        let (key, _) = session.host_key().ok_or(
-            "SSH server identity verification failed: server did not provide a host key; login authentication was not attempted",
-        )?;
-        check_known_host(&hosts, ip, key).map_err(|err| {
-            format!("SSH server identity verification failed: {err}; login authentication was not attempted")
-        })?;
-        authenticate(&session, user, ip, authentication)?;
-        session.set_keepalive(true, 30);
-
-        self.session = Some(session);
+        #[cfg(test)]
+        let (host, port, known_hosts) = match &self.test_connection {
+            Some((address, path)) => (address.ip().to_string(), address.port(), path.clone()),
+            None => (host.to_owned(), port, known_hosts),
+        };
+        self.session = Some(crate::ssh::connect(crate::ssh::SshEndpoint {
+            host: &host,
+            port,
+            user,
+            authentication,
+            known_hosts: &known_hosts,
+        })?);
         info!("Successfully connected to remote server: {user}@{ip}");
         Ok(())
     }
@@ -177,27 +145,27 @@ impl RemoteSync {
     }
 
     pub fn upload_file(&self, local: &Path) -> io::Result<()> {
-        self.upload_file_inner(local, None)
+        self.upload_file_inner(local, None, None)
     }
 
-    pub(crate) fn upload_file_verified(&self, local: &Path, expected_hash: &str) -> io::Result<()> {
+    pub(crate) fn upload_file_verified(&self, local: &Path, expected_hash: &str, expected_target: Option<&PathState>) -> io::Result<()> {
         let local = validate_local_path(local)?;
-        self.upload_file_inner(&local, Some(expected_hash))
+        self.upload_file_inner(&local, Some(expected_hash), expected_target)
     }
 
-    fn upload_file_inner(&self, local: &Path, expected_hash: Option<&str>) -> io::Result<()> {
+    fn upload_file_inner(&self, local: &Path, expected_hash: Option<&str>, expected_target: Option<&PathState>) -> io::Result<()> {
         self.ensure_connected()?;
         if expected_hash.is_none() {
             wait_until_stable(local, Duration::from_secs(1))?;
         }
         let remote = self.remote_path(local)?;
         let sftp = self.sftp()?;
-        let original = if expected_hash.is_some() {
+        if expected_hash.is_some() {
             validate_remote_parents(&sftp, &remote)?;
-            Some(remote_state(&sftp, &remote)?)
-        } else {
-            None
-        };
+            if remote_state(&sftp, &remote)?.as_ref() != expected_target {
+                return Err(io::Error::other("remote destination changed since initial comparison"));
+            }
+        }
         if let Some(parent) = parent_unix(&remote) {
             sftp_mkdir_all(&sftp, &parent)?;
         }
@@ -227,7 +195,7 @@ impl RemoteSync {
                     ));
                 }
                 validate_remote_parents(&sftp, &remote)?;
-                if remote_state(&sftp, &remote)?.as_ref() != original.as_ref().unwrap().as_ref() {
+                if remote_state(&sftp, &remote)?.as_ref() != expected_target {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "remote destination changed during upload",
@@ -299,13 +267,15 @@ impl RemoteSync {
         Ok(entries)
     }
 
-    pub(crate) fn download_file(&self, local: &Path, expected_hash: &str) -> io::Result<()> {
+    pub(crate) fn download_file(&self, local: &Path, expected_hash: &str, expected_local: Option<&PathState>) -> io::Result<()> {
         let local = validate_local_path(local)?;
         let remote = self.remote_path(&local)?;
         let sftp = self.sftp()?;
         validate_remote_parents(&sftp, &remote)?;
-        let original = local_state(&local)?;
-        if original == Some(PathState::Directory) {
+        if local_state(&local)?.as_ref() != expected_local {
+            return Err(io::Error::other("local destination changed since initial comparison"));
+        }
+        if expected_local == Some(&PathState::Directory) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "cannot replace a local directory with a file",
@@ -344,7 +314,7 @@ impl RemoteSync {
                 ));
             }
             validate_local_path(&local)?;
-            if local_state(&local)? != original {
+            if local_state(&local)?.as_ref() != expected_local {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "local destination changed during download",
@@ -425,31 +395,6 @@ impl RemoteSync {
     }
 }
 
-fn authenticate(
-    session: &Session,
-    user: &str,
-    host: &str,
-    authentication: TargetAuthentication<'_>,
-) -> io::Result<()> {
-    let (result, method, setting) = match authentication {
-        TargetAuthentication::Password(password) => (
-            session.userauth_password(user, password),
-            "password",
-            "target_password",
-        ),
-        TargetAuthentication::PrivateKey(key) => (
-            session.userauth_pubkey_file(user, None, key.as_ref(), None),
-            "private-key",
-            "target_ssh_key",
-        ),
-    };
-    result.map_err(|err| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("SSH {method} authentication failed for {user}@{host} using {setting}: {err}"),
-        )
-    })
-}
 
 fn required_str<'a>(
     value: &'a Option<String>,
@@ -543,29 +488,6 @@ fn validate_remote_parents(sftp: &Sftp, path: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn check_known_host(hosts: &KnownHosts, host: &str, key: &[u8]) -> io::Result<()> {
-    if host.contains('\0') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "SSH host contains NUL",
-        ));
-    }
-    match hosts.check_port(host, 22, key) {
-        CheckResult::Match => Ok(()),
-        CheckResult::Mismatch => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "SSH host key changed; verify known_hosts out of band",
-        )),
-        CheckResult::NotFound => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "SSH host is not in ~/.ssh/known_hosts; verify and register its key first",
-        )),
-        CheckResult::Failure => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "SSH host key verification failed",
-        )),
-    }
-}
 
 fn wait_until_stable(path: &Path, max: Duration) -> io::Result<()> {
     let start = Instant::now();
@@ -738,17 +660,6 @@ mod tests {
         assert!(path.ends_with("TEMP/x"));
     }
 
-    #[test]
-    fn host_verification_rejects_unknown_and_changed_keys() {
-        let session = ssh2::Session::new().unwrap();
-        let mut hosts = session.known_hosts().unwrap();
-        assert!(super::check_known_host(&hosts, "example.test", b"key").is_err());
-        hosts
-            .add("example.test", b"key", "", ssh2::KnownHostKeyFormat::SshRsa)
-            .unwrap();
-        assert!(super::check_known_host(&hosts, "example.test", b"key").is_ok());
-        assert!(super::check_known_host(&hosts, "example.test", b"changed").is_err());
-    }
 
     #[cfg(unix)]
     #[test]

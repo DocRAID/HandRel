@@ -102,9 +102,9 @@ pub(crate) fn run(
             }
             PathState::File(hash) => {
                 if choice == Choice::Source {
-                    remote.upload_file_verified(path, hash)?;
+                    remote.upload_file_verified(path, hash, target.get(path))?;
                 } else {
-                    remote.download_file(path, hash)?;
+                    remote.download_file(path, hash, local.get(path))?;
                 }
             }
         }

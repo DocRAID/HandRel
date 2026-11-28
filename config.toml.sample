@@ -7,6 +7,8 @@ pending_delete_time = ""        # empty = immediate; "30s" / "5m" / "1h" (bare n
 
 [target]
 target_ip = "192.168.xxx.xxx"
+# target_port = 22
+# target_known_hosts = "~/.ssh/known_hosts" # native current-user home by default; verify host keys out of band
 target_user = "backup"
 target_working_dir = "/home/backup/backup"
 # ---  Select one of the two authentication methods.  ---

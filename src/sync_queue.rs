@@ -66,7 +66,10 @@ impl ActionQueue {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("."),
             ))?,
-            host: config.target.target_ip.clone(),
+            host: config.target.target_ip.as_ref().map(|host| match config.target.target_port.unwrap_or(22) {
+                22 => host.clone(),
+                port => format!("[{host}]:{port}"),
+            }),
             user: config.target.target_user.clone(),
             root: config.target.target_working_dir.clone(),
         };
