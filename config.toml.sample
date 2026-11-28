@@ -47,6 +47,9 @@ peer = "pc-b"
 exclude = ["**/.cache/**", "**/node_modules/**", "**/*.swp"]
 conflict_policy = "abort"      # Only abort is supported; no automatic conflict resolution.
 delete_policy = "tracked-only" # Or "none"; unknown Target entries are never silently deleted.
+# Planning compares SHA-256 snapshots against the last shared Baseline, never mtime.
+# The first Baseline needs an exact snapshot/role/policy digest approval, even for equal trees.
+# Empty directories are included. NFC/case aliases, type conflicts and unknown Target data stop application.
 allow_source_shutdown = false # Local approval only, never changed by a peer; disabled by default.
 allow_protected_paths = false # Local opt-in for protected paths; keep false for ordinary work.
 

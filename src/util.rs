@@ -13,8 +13,12 @@ static UPLOAD_ID: AtomicU64 = AtomicU64::new(0);
 pub fn calculate_hash(path: &Path) -> io::Result<String> {
     let file = fs::File::open(path)?;
     let mut reader = io::BufReader::with_capacity(64 * 1024, file);
+    hash_reader(&mut reader)
+}
+
+pub(crate) fn hash_reader(reader: &mut impl io::Read) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    io::copy(&mut reader, &mut hasher)?;
+    io::copy(reader, &mut hasher)?;
     Ok(format!("{:x}", hasher.finalize()))
 }
 

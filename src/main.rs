@@ -8,6 +8,7 @@ mod util;
 mod platform;
 mod storage;
 mod ssh;
+mod handoff;
 
 use crate::configure::{get_config, BackupConfig};
 use crate::local_recovery::{perform_backup, perform_restore};
