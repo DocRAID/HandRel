@@ -62,8 +62,16 @@ cargo run restore --backup-path ./backup1 --restore-to ./recovered
 `[backup]`을 설정했다면 `cargo run backup`만 실행해도 됩니다.
 `--source`와 `--targets`는 해당 기본값을 각각 덮어쓰며, 대상 목록은 병합하지 않습니다.
 
-백업 루트의 `.filedrust-manifest.json`은 복원에 필요합니다.
+백업은 매번 별도 `.filedrust-generation-*` 디렉토리에 전체 복사본을 만듭니다.
+검증·저장이 끝나면 루트 `.filedrust-manifest.json`을 교체해 최신 세대를 선택합니다.
+실패하거나 강제 종료돼도 이전 성공 세대는 덮어쓰지 않습니다.
+대상이 여러 개일 때 최신 세대 전환은 대상별이며, 전체 대상이 한 번에 전환되지는 않습니다.
+
+`--backup-path ./backup1`은 최신 성공 세대, `--backup-path ./backup1/.filedrust-generation-이름`은
+지정한 과거 세대를 복원합니다. 기존 평면 구조의 manifest 백업도 복원할 수 있습니다.
 manifest가 없는 이전 백업은 원본에서 다시 백업해야 합니다.
+과거 세대는 자동 삭제하지 않으므로 전체 복사본을 보관할 여유 공간이 필요합니다.
+강제 종료로 남은 미완료 세대는 최신 백업으로 선택되지 않으며, manifest가 없으면 복원할 수 없습니다.
 심볼릭 링크·특수파일·UTF-8이 아닌 상대 경로와 원본·대상 경로 중첩은 지원하지 않습니다.
 
 ### 원격 동기화
@@ -90,6 +98,6 @@ cargo run sync --all
 
 현재 미지원 기능 중 개선 후보입니다.
 
-- 증분 백업과 버전 이력
+- 증분 백업과 세대 보관 정책
 - 프로세스 중단 중 발생한 변경 자동 탐색
 - 암호가 설정된 SSH 개인 키 지원

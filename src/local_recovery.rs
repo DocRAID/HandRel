@@ -18,6 +18,8 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 struct Manifest {
     files: Vec<ManifestFile>,
     directories: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,13 +53,15 @@ pub fn perform_backup(
     let mut manifest = Manifest {
         files: jobs,
         directories,
+        generation: None,
     };
     validate_manifest(&manifest, false)?;
     for target in &targets {
-        validate_destinations(target, &manifest)?;
+        check_destination(target, true)?;
         check_destination(&target.join(MANIFEST_NAME), false)?;
     }
-    prepare_target_dirs(&manifest, &targets)?;
+    let mut staged = StagedBackups::create(&targets)?;
+    prepare_target_dirs(&manifest, &staged.paths)?;
 
     let pool_size = resolve_pool_size(thread_limit, manifest.files.len()).min(manifest.files.len());
     info!(
@@ -67,7 +71,7 @@ pub fn perform_backup(
     );
     let (tx, rx) = mpsc::channel();
     let jobs = Mutex::new((0..manifest.files.len()).collect());
-    let targets_ref = targets.as_slice();
+    let targets_ref = staged.paths.as_slice();
     let manifest_ref = &manifest;
     let source_root = if source.is_file() {
         source
@@ -116,14 +120,24 @@ pub fn perform_backup(
     manifest.files.sort_by(|a, b| a.path.cmp(&b.path));
     manifest.directories.sort();
     let bytes = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
-    for target in &targets {
-        let destination = target.join(MANIFEST_NAME);
-        let (mut file, temporary) = TemporaryFile::create(&destination)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        check_destination(&destination, false)?;
-        fs::rename(&temporary.path, &destination)?;
+    for (target, generation) in targets.iter().zip(&staged.paths) {
+        write_manifest(generation, &bytes)?;
+        for directory in manifest.directories.iter().rev() {
+            sync_directory(&generation.join(directory))?;
+        }
+        sync_directory(generation)?;
+        sync_directory(target)?;
+    }
+    staged.complete = true;
+    for (target, generation) in targets.iter().zip(&staged.paths) {
+        manifest.generation = Some(
+            generation
+                .file_name()
+                .ok_or_else(|| invalid("backup generation has no basename"))?
+                .into(),
+        );
+        write_manifest(target, &serde_json::to_vec(&manifest).map_err(io::Error::other)?)?;
+        info!("백업 세대: {}", generation.display());
     }
     info!(
         "백업 완료: {} files, {}",
@@ -231,6 +245,68 @@ fn backup_prepared_file(
     Ok(hash)
 }
 
+struct StagedBackups {
+    paths: Vec<PathBuf>,
+    complete: bool,
+}
+
+impl StagedBackups {
+    fn create(targets: &[PathBuf]) -> io::Result<Self> {
+        let mut staged = Self {
+            paths: Vec::with_capacity(targets.len()),
+            complete: false,
+        };
+        for target in targets {
+            fs::create_dir_all(target)?;
+            loop {
+                let generation = target.join(format!(
+                    ".filedrust-generation-{}-{}",
+                    std::process::id(),
+                    NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+                ));
+                match fs::create_dir(&generation) {
+                    Ok(()) => {
+                        staged.paths.push(generation);
+                        break;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(staged)
+    }
+}
+
+impl Drop for StagedBackups {
+    fn drop(&mut self) {
+        if !self.complete {
+            for path in &self.paths {
+                if let Err(err) = fs::remove_dir_all(path) {
+                    warn!("Cannot remove incomplete backup {}: {err}", path.display());
+                }
+            }
+        }
+    }
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+fn write_manifest(root: &Path, bytes: &[u8]) -> io::Result<()> {
+    let destination = root.join(MANIFEST_NAME);
+    let (mut file, temporary) = TemporaryFile::create(&destination)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    check_destination(&destination, false)?;
+    fs::rename(&temporary.path, destination)?;
+    sync_directory(root)
+}
+
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
@@ -302,6 +378,14 @@ fn reject_overlap(left: &Path, right: &Path) -> io::Result<()> {
 }
 
 fn validate_manifest(manifest: &Manifest, require_hashes: bool) -> io::Result<()> {
+    if let Some(generation) = &manifest.generation {
+        let mut components = generation.components();
+        if !matches!(components.next(), Some(Component::Normal(_)))
+            || components.next().is_some()
+        {
+            return Err(invalid("invalid backup generation path"));
+        }
+    }
     let mut paths = HashSet::new();
     let mut files: HashSet<&Path> = HashSet::new();
     for (path, hash) in manifest.directories.iter().map(|path| (path, None)).chain(
@@ -444,6 +528,11 @@ pub fn perform_restore(backup_path: PathBuf, restore_to: PathBuf) -> io::Result<
     })?;
     let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     validate_manifest(&manifest, true)?;
+    let backup_path = if let Some(generation) = &manifest.generation {
+        checked_root(&backup_path.join(generation))?
+    } else {
+        backup_path
+    };
     validate_destinations(&backup_path, &manifest)?;
     validate_destinations(&restore_to, &manifest)?;
     for directory in &manifest.directories {
@@ -544,7 +633,9 @@ mod tests {
         fs::write(restored.join("a"), b"old a").unwrap();
         fs::write(restored.join("z"), b"old z").unwrap();
         perform_backup(source, vec![backup.clone()], None).unwrap();
-        fs::write(backup.join("z"), b"tampered").unwrap();
+        let manifest: Manifest =
+            serde_json::from_slice(&fs::read(backup.join(MANIFEST_NAME)).unwrap()).unwrap();
+        fs::write(backup.join(manifest.generation.unwrap()).join("z"), b"tampered").unwrap();
         assert!(perform_restore(backup, restored.clone()).is_err());
         assert_eq!(fs::read(restored.join("a")).unwrap(), b"old a");
         assert_eq!(fs::read(restored.join("z")).unwrap(), b"old z");
@@ -562,6 +653,7 @@ mod tests {
                     path: path.into(),
                     hash: "0".repeat(64),
                 }],
+                generation: None,
                 directories: Vec::new(),
             };
             fs::write(
@@ -594,9 +686,105 @@ mod tests {
         let restored = fixture.path("restored");
         fs::write(&source, b"one file").unwrap();
         perform_backup(source, vec![backup.clone()], None).unwrap();
-        assert_eq!(fs::read(backup.join("file.txt")).unwrap(), b"one file");
         perform_restore(backup, restored.clone()).unwrap();
         assert_eq!(fs::read(restored.join("file.txt")).unwrap(), b"one file");
+    }
+
+    #[test]
+    fn successive_backups_restore_latest_and_previous_generations() {
+        let fixture = Fixture::new();
+        let source = fixture.path("source");
+        let targets = vec![fixture.path("backup1"), fixture.path("backup2")];
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("file"), b"first").unwrap();
+        perform_backup(source.clone(), targets.clone(), Some(1)).unwrap();
+        let previous: Vec<PathBuf> = targets
+            .iter()
+            .map(|target| {
+                let manifest: Manifest =
+                    serde_json::from_slice(&fs::read(target.join(MANIFEST_NAME)).unwrap()).unwrap();
+                target.join(manifest.generation.unwrap())
+            })
+            .collect();
+        fs::write(source.join("file"), b"second").unwrap();
+        perform_backup(source, targets.clone(), Some(1)).unwrap();
+        for (index, (target, old)) in targets.into_iter().zip(previous).enumerate() {
+            let latest_restore = fixture.path(&format!("latest-{index}"));
+            let previous_restore = fixture.path(&format!("previous-{index}"));
+            perform_restore(target, latest_restore.clone()).unwrap();
+            perform_restore(old, previous_restore.clone()).unwrap();
+            assert_eq!(fs::read(latest_restore.join("file")).unwrap(), b"second");
+            assert_eq!(fs::read(previous_restore.join("file")).unwrap(), b"first");
+        }
+    }
+
+    #[test]
+    fn interrupted_staging_preserves_last_successful_backup() {
+        let fixture = Fixture::new();
+        let source = fixture.path("source");
+        let backup = fixture.path("backup");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("file"), b"old").unwrap();
+        perform_backup(source.clone(), vec![backup.clone()], Some(1)).unwrap();
+        let previous_manifest = fs::read(backup.join(MANIFEST_NAME)).unwrap();
+        fs::write(source.join("file"), b"new").unwrap();
+        let incomplete;
+        {
+            let staged = StagedBackups::create(std::slice::from_ref(&backup)).unwrap();
+            incomplete = staged.paths[0].clone();
+            backup_prepared_file(
+                &ManifestFile { path: "file".into(), hash: String::new() },
+                &source,
+                &staged.paths,
+            )
+            .unwrap();
+            assert!(backup_prepared_file(
+                &ManifestFile { path: "missing".into(), hash: String::new() },
+                &source,
+                &staged.paths,
+            )
+            .is_err());
+        }
+        assert!(!incomplete.exists());
+        assert_eq!(fs::read(backup.join(MANIFEST_NAME)).unwrap(), previous_manifest);
+        let restored = fixture.path("restored");
+        perform_restore(backup, restored.clone()).unwrap();
+        assert_eq!(fs::read(restored.join("file")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn flat_manifest_backups_remain_restorable() {
+        let fixture = Fixture::new();
+        let backup = fixture.path("backup");
+        let restored = fixture.path("restored");
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("file"), b"legacy").unwrap();
+        let hash = calculate_hash(&backup.join("file")).unwrap();
+        fs::write(
+            backup.join(MANIFEST_NAME),
+            format!(r#"{{"files":[{{"path":"file","hash":"{hash}"}}],"directories":[]}}"#),
+        )
+        .unwrap();
+        perform_restore(backup, restored.clone()).unwrap();
+        assert_eq!(fs::read(restored.join("file")).unwrap(), b"legacy");
+    }
+
+    #[test]
+    fn restore_rejects_generation_path_escape() {
+        let fixture = Fixture::new();
+        let backup = fixture.path("backup");
+        fs::create_dir(&backup).unwrap();
+        for generation in ["../outside", "/absolute", "nested/generation", "."] {
+            let manifest = Manifest {
+                files: Vec::new(),
+                directories: Vec::new(),
+                generation: Some(generation.into()),
+            };
+            fs::write(backup.join(MANIFEST_NAME), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let restored = fixture.path("restored");
+            assert!(perform_restore(backup.clone(), restored.clone()).is_err());
+            assert!(!restored.exists());
+        }
     }
 
     #[cfg(unix)]
