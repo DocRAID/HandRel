@@ -59,10 +59,9 @@ impl RemoteSync {
         if let Some((_, path)) = &self.test_connection {
             return Ok(path.clone());
         }
-        let home = env::var_os("HOME").ok_or(
-            "SSH server identity verification failed: HOME is not set; login authentication was not attempted",
-        )?;
-        Ok(PathBuf::from(home).join(".ssh/known_hosts"))
+        Ok(crate::platform::home_dir().map_err(|err| {
+            format!("SSH server identity verification failed: cannot locate native home: {err}; login authentication was not attempted")
+        })?.join(".ssh/known_hosts"))
     }
 
     pub fn is_connected(&self) -> bool {
@@ -235,25 +234,7 @@ impl RemoteSync {
                     ));
                 }
             }
-            let mut channel = self
-                .session
-                .as_ref()
-                .unwrap()
-                .channel_session()
-                .map_err(ssh_io)?;
-            channel
-                .exec(&replacement_command(&temporary, &remote))
-                .map_err(ssh_io)?;
-            io::copy(&mut channel, &mut io::sink())?;
-            io::copy(&mut channel.stderr(), &mut io::sink())?;
-            channel.wait_close().map_err(ssh_io)?;
-            if channel.exit_status().map_err(ssh_io)? != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "remote mv -fT failed; destination was not directly overwritten",
-                ));
-            }
-            Ok(())
+            crate::ssh::posix_rename(self.session.as_ref().unwrap(), &temporary, &remote)
         })();
         if result.is_err() {
             drop(dst);
@@ -333,7 +314,7 @@ impl RemoteSync {
         let parent = local.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "download path has no parent")
         })?;
-        fs::create_dir_all(parent)?;
+        crate::platform::create_dir_all(parent)?;
         let temporary = parent.join(format!(
             ".filedrust-download-{}-{}.tmp",
             std::process::id(),
@@ -346,14 +327,16 @@ impl RemoteSync {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut destination = options.open(&temporary)?;
+        let destination = options.open(&temporary)?;
         let result = (|| {
+            let mut destination = destination;
             let mut source = sftp.open(Path::new(&remote)).map_err(ssh_io)?;
             io::copy(&mut source, &mut destination)?;
             if let Ok(metadata) = fs::metadata(&local) {
                 destination.set_permissions(metadata.permissions())?;
             }
             destination.sync_all()?;
+            drop(destination);
             if calculate_hash(&temporary)? != expected_hash {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -367,15 +350,16 @@ impl RemoteSync {
                     "local destination changed during download",
                 ));
             }
-            fs::rename(&temporary, &local)
+            crate::storage::publish_file(&temporary, &local).map_err(io::Error::from)
         })();
-        drop(destination);
         if result.is_err() {
             if let Err(err) = fs::remove_file(&temporary) {
-                log::warn!(
-                    "cannot remove temporary download {}: {err}",
-                    temporary.display()
-                );
+                if err.kind() != io::ErrorKind::NotFound {
+                    log::warn!(
+                        "cannot remove temporary download {}: {err}",
+                        temporary.display()
+                    );
+                }
             }
         }
         result
@@ -485,16 +469,9 @@ pub(crate) fn validate_local_path(path: &Path) -> io::Result<PathBuf> {
     let absolute = normalize_abs(path)?;
     for ancestor in absolute.ancestors() {
         match fs::symlink_metadata(ancestor) {
-            Ok(metadata)
-                if metadata.file_type().is_symlink()
-                    || (!metadata.is_dir() && !metadata.is_file()) =>
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("symlinks and special files are unsupported: {:?}", ancestor),
-                ));
-            }
-            Ok(_) => {}
+            Ok(metadata) => crate::platform::validate_file_type(&metadata).map_err(|err| {
+                io::Error::new(err.kind(), format!("{}: {err}", ancestor.display()))
+            })?,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
@@ -590,11 +567,6 @@ fn check_known_host(hosts: &KnownHosts, host: &str, key: &[u8]) -> io::Result<()
     }
 }
 
-fn replacement_command(temporary: &str, destination: &str) -> String {
-    let quote = |path: &str| format!("'{}'", path.replace('\'', "'\\''"));
-    format!("mv -fT -- {} {}", quote(temporary), quote(destination))
-}
-
 fn wait_until_stable(path: &Path, max: Duration) -> io::Result<()> {
     let start = Instant::now();
     let mut last = fs::metadata(path)?;
@@ -655,7 +627,9 @@ fn map_local_to_remote(local: &Path, source_root: &Path, remote_root: &str) -> i
     for component in rel.components() {
         if let Component::Normal(part) = component {
             remote.push('/');
-            remote.push_str(&part.to_string_lossy());
+            remote.push_str(part.to_str().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "remote filename is not UTF-8")
+            })?);
         }
     }
     Ok(remote)
@@ -671,8 +645,10 @@ fn parent_unix(path: &str) -> Option<String> {
     }
 }
 
-fn unix_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+fn unix_path(path: &Path) -> io::Result<&str> {
+    path.to_str().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "remote filename is not UTF-8")
+    })
 }
 
 fn sftp_mkdir_all(sftp: &Sftp, path: &str) -> io::Result<()> {
@@ -711,7 +687,7 @@ fn remove_remote_path(sftp: &Sftp, remote: &str) -> io::Result<()> {
         Ok(stat) if stat.is_dir() => {
             let entries = sftp.readdir(path).map_err(ssh_io)?;
             for (child, _) in entries {
-                remove_remote_path(sftp, &unix_path(&child))?;
+                remove_remote_path(sftp, unix_path(&child)?)?;
             }
             sftp.rmdir(path).map_err(ssh_io)
         }
@@ -745,7 +721,7 @@ mod tests {
     #[test]
     fn rejects_path_outside_source_root() {
         let cwd = env::current_dir().unwrap();
-        let err = map_local_to_remote(&cwd, Path::new("/tmp"), "/backup").unwrap_err();
+        let err = map_local_to_remote(&cwd, &cwd.join("different-root"), "/backup").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
@@ -776,35 +752,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn replacement_handles_shell_characters_and_refuses_directories() {
-        let root = env::temp_dir().join(format!("filedrust-move-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let temporary = root.join("new '; touch injected; '.txt");
-        let destination = root.join("old ' file.txt");
-        std::fs::write(&temporary, b"new").unwrap();
-        std::fs::write(&destination, b"old").unwrap();
-        let status = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(super::replacement_command(
-                temporary.to_str().unwrap(),
-                destination.to_str().unwrap(),
-            ))
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert_eq!(std::fs::read(&destination).unwrap(), b"new");
-        std::fs::write(&temporary, b"retry").unwrap();
-        let status = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(super::replacement_command(
-                temporary.to_str().unwrap(),
-                root.to_str().unwrap(),
-            ))
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(!status.success());
-        assert_eq!(std::fs::read(&destination).unwrap(), b"new");
-        std::fs::remove_dir_all(root).unwrap();
+    fn remote_names_preserve_backslashes_and_reject_non_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = env::current_dir().unwrap();
+        assert_eq!(
+            map_local_to_remote(&root.join("name\\literal"), &root, "/backup").unwrap(),
+            "/backup/name\\literal",
+        );
+        assert_eq!(super::unix_path(Path::new("name\\literal")).unwrap(), "name\\literal");
+        let invalid = root.join(std::ffi::OsStr::from_bytes(b"invalid\xff"));
+        assert_eq!(
+            map_local_to_remote(&invalid, &root, "/backup").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput,
+        );
     }
 }

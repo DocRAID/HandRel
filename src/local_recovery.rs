@@ -3,7 +3,8 @@ use chrono::Local;
 use log::{info, trace, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::io::Write;
+#[cfg(not(windows))]
+use crate::platform::sync_directory;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
@@ -122,11 +123,14 @@ pub fn perform_backup(
     let bytes = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
     for (target, generation) in targets.iter().zip(&staged.paths) {
         write_manifest(generation, &bytes)?;
-        for directory in manifest.directories.iter().rev() {
-            sync_directory(&generation.join(directory))?;
+        #[cfg(not(windows))]
+        {
+            for directory in manifest.directories.iter().rev() {
+                sync_directory(&generation.join(directory))?;
+            }
+            sync_directory(generation)?;
+            sync_directory(target)?;
         }
-        sync_directory(generation)?;
-        sync_directory(target)?;
     }
     staged.complete = true;
     for (target, generation) in targets.iter().zip(&staged.paths) {
@@ -205,13 +209,13 @@ fn collect_file_jobs(root: &Path) -> io::Result<(Vec<ManifestFile>, Vec<PathBuf>
 
 fn prepare_target_dirs(manifest: &Manifest, targets: &[PathBuf]) -> io::Result<()> {
     for target in targets {
-        fs::create_dir_all(target)?;
+        crate::platform::create_dir_all(target)?;
         for directory in &manifest.directories {
-            fs::create_dir_all(target.join(directory))?;
+            crate::platform::create_dir_all(&target.join(directory))?;
         }
         for file in &manifest.files {
             if let Some(parent) = file.path.parent() {
-                fs::create_dir_all(target.join(parent))?;
+                crate::platform::create_dir_all(&target.join(parent))?;
             }
         }
     }
@@ -257,14 +261,14 @@ impl StagedBackups {
             complete: false,
         };
         for target in targets {
-            fs::create_dir_all(target)?;
+            crate::platform::create_dir_all(target)?;
             loop {
                 let generation = target.join(format!(
                     ".filedrust-generation-{}-{}",
                     std::process::id(),
                     NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
                 ));
-                match fs::create_dir(&generation) {
+                match crate::platform::create_dir(&generation) {
                     Ok(()) => {
                         staged.paths.push(generation);
                         break;
@@ -290,21 +294,10 @@ impl Drop for StagedBackups {
     }
 }
 
-fn sync_directory(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    fs::File::open(path)?.sync_all()?;
-    Ok(())
-}
-
 fn write_manifest(root: &Path, bytes: &[u8]) -> io::Result<()> {
     let destination = root.join(MANIFEST_NAME);
-    let (mut file, temporary) = TemporaryFile::create(&destination)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
     check_destination(&destination, false)?;
-    fs::rename(&temporary.path, destination)?;
-    sync_directory(root)
+    crate::storage::write_bytes(&destination, bytes).map_err(Into::into)
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -329,13 +322,7 @@ fn checked_root(path: &Path) -> io::Result<PathBuf> {
             _ => normalized.push(component.as_os_str()),
         }
         match fs::symlink_metadata(&normalized) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(invalid(format!(
-                    "symlinks are unsupported: {}",
-                    normalized.display()
-                )));
-            }
-            Ok(_) => {}
+            Ok(metadata) => crate::platform::validate_file_type(&metadata)?,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
@@ -510,7 +497,7 @@ fn atomic_copy(source: &Path, destination: &Path, hash: &str) -> io::Result<()> 
         )));
     }
     check_destination(destination, false)?;
-    fs::rename(&temporary.path, destination)
+    crate::storage::publish_file(&temporary.path, destination).map_err(Into::into)
 }
 
 pub fn perform_restore(backup_path: PathBuf, restore_to: PathBuf) -> io::Result<()> {

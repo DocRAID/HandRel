@@ -1,6 +1,7 @@
 use crate::configure::Config;
 use crate::remote_sync::FileAction;
 use crate::util::normalize_abs;
+use crate::storage::PublishError;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -35,6 +36,9 @@ pub(crate) struct ActionQueue {
     path: PathBuf,
     state: State,
     _lock: File,
+    poisoned: bool,
+    #[cfg(test)]
+    fail_after_publish: bool,
 }
 
 impl ActionQueue {
@@ -87,11 +91,12 @@ impl ActionQueue {
             .create(true)
             .truncate(false)
             .open(lock_path)?;
-        lock.try_lock().map_err(|err| {
-            io::Error::new(
+        lock.try_lock().map_err(|err| match err {
+            fs::TryLockError::WouldBlock => io::Error::new(
                 io::ErrorKind::WouldBlock,
-                format!("another sync process holds the journal: {err}"),
-            )
+                "another sync process holds the journal",
+            ),
+            fs::TryLockError::Error(err) => err,
         })?;
         match fs::remove_file(&temporary) {
             Ok(()) => {}
@@ -120,59 +125,73 @@ impl ActionQueue {
             path,
             state,
             _lock: lock,
+            poisoned: false,
+            #[cfg(test)]
+            fail_after_publish: false,
         })
     }
 
     pub fn push(&mut self, action: FileAction, due_at: SystemTime) -> io::Result<()> {
+        self.check_healthy()?;
         self.state
             .actions
             .push_back(QueuedAction { action, due_at });
         if let Err(err) = self.save() {
-            self.state.actions.pop_back();
-            return Err(err);
+            match err {
+                PublishError::NotPublished(err) => {
+                    self.state.actions.pop_back();
+                    return Err(err);
+                }
+                PublishError::PublishedDurabilityUnknown(err) => {
+                    self.poisoned = true;
+                    return Err(err);
+                }
+            }
         }
         Ok(())
     }
 
-    pub fn front(&self) -> Option<QueuedAction> {
-        self.state.actions.front().cloned()
+    pub fn front(&self) -> io::Result<Option<QueuedAction>> {
+        self.check_healthy()?;
+        Ok(self.state.actions.front().cloned())
+    }
+
+    fn check_healthy(&self) -> io::Result<()> {
+        if self.poisoned {
+            Err(io::Error::other("sync journal publication durability is unknown; restart required"))
+        } else {
+            Ok(())
+        }
     }
 
     pub fn acknowledge(&mut self) -> io::Result<()> {
+        self.check_healthy()?;
         let action = self.state.actions.pop_front();
         if let Err(err) = self.save() {
-            if let Some(action) = action {
-                self.state.actions.push_front(action);
+            match err {
+                PublishError::NotPublished(err) => {
+                    if let Some(action) = action {
+                        self.state.actions.push_front(action);
+                    }
+                    return Err(err);
+                }
+                PublishError::PublishedDurabilityUnknown(err) => {
+                    self.poisoned = true;
+                    return Err(err);
+                }
             }
-            return Err(err);
         }
         Ok(())
     }
 
-    fn save(&self) -> io::Result<()> {
-        let temporary = self.path.with_extension("tmp");
-        let result = (|| {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let file = options.open(&temporary)?;
-            let mut writer = io::BufWriter::new(&file);
-            serde_json::to_writer(&mut writer, &self.state).map_err(io::Error::other)?;
-            io::Write::flush(&mut writer)?;
-            file.sync_all()?;
-            fs::rename(&temporary, &self.path)?;
-            #[cfg(unix)]
-            File::open(self.path.parent().unwrap())?.sync_all()?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
+    fn save(&mut self) -> Result<(), PublishError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_after_publish) {
+            return crate::storage::write_json_with_sync(&self.path, &self.state, |_| {
+                Err(io::Error::other("injected directory sync failure"))
+            });
         }
-        result
+        crate::storage::write_json(&self.path, &self.state)
     }
 }
 
@@ -244,12 +263,13 @@ mod tests {
         )
         .unwrap();
         let mut queue = ActionQueue::open_at(&directory.0, destination("host")).unwrap();
-        assert_eq!(queue.front().unwrap().due_at, due);
+        assert_eq!(queue.front().unwrap().unwrap().due_at, due);
         queue.acknowledge().unwrap();
         drop(queue);
         assert!(ActionQueue::open_at(&directory.0, destination("host"))
             .unwrap()
             .front()
+            .unwrap()
             .is_none());
     }
 
@@ -293,6 +313,24 @@ mod tests {
         fs::remove_dir(temporary).unwrap();
         let mut queue = ActionQueue::open_at(&directory.0, destination("host")).unwrap();
         queue.acknowledge().unwrap();
-        assert!(queue.front().is_none());
+        assert!(queue.front().unwrap().is_none());
+    }
+
+    #[test]
+    fn published_sync_failure_stops_worker_until_restart() {
+        let directory = Directory::new();
+        let mut queue = ActionQueue::open_at(&directory.0, destination("host")).unwrap();
+        queue.fail_after_publish = true;
+        assert!(queue.push(test_action(directory.0.join("file")), SystemTime::UNIX_EPOCH).is_err());
+        assert!(queue.front().is_err());
+        assert!(queue.acknowledge().is_err());
+        drop(queue);
+        let mut queue = ActionQueue::open_at(&directory.0, destination("host")).unwrap();
+        assert!(queue.front().unwrap().is_some());
+        queue.fail_after_publish = true;
+        assert!(queue.acknowledge().is_err());
+        assert!(queue.front().is_err());
+        drop(queue);
+        assert!(ActionQueue::open_at(&directory.0, destination("host")).unwrap().front().unwrap().is_none());
     }
 }

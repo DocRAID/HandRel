@@ -5,6 +5,9 @@ mod logging;
 mod remote_sync;
 mod sync_queue;
 mod util;
+mod platform;
+mod storage;
+mod ssh;
 
 use crate::configure::{get_config, BackupConfig};
 use crate::local_recovery::{perform_backup, perform_restore};

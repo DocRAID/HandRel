@@ -56,7 +56,7 @@ targets = ["./backup1", "./backup2"]
 - `applier_thread`: 로컬 백업 워커 수. 원격 전송은 단일 워커
 - `target_password` & `target_ssh_key` : 로그인 옵션 택1, 비밀번호가 있으면 키보다 우선하며, 실패해도 키 인증으로 전환하지 않습니다.
 
-대상 서버는 GNU 호환 `mv`, `fsync@openssh.com` 지원이 필요합니다.
+대상 서버는 OpenSSH `posix-rename@openssh.com`, `fsync@openssh.com` 지원이 필요합니다. 로컬 게시도 OS sync/write-through 실패 시 성공으로 처리하지 않습니다.
 
 ## Detail-Useage
 

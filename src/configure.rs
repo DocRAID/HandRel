@@ -63,15 +63,7 @@ impl TargetConfig {
         {
             let path = Path::new(key);
             let path = if let Ok(relative) = path.strip_prefix("~") {
-                let home = env::var_os("HOME")
-                    .filter(|home| !home.is_empty())
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "target_ssh_key의 ~ 경로를 확장할 수 없습니다: HOME이 설정되지 않았습니다.",
-                        )
-                    })?;
-                Cow::Owned(PathBuf::from(home).join(relative))
+                Cow::Owned(crate::platform::home_dir()?.join(relative))
             } else {
                 Cow::Borrowed(path)
             };
@@ -267,7 +259,7 @@ mod tests {
 
     #[test]
     fn private_key_expands_current_home() {
-        let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+        let home = std::env::home_dir();
         for (key, suffix) in [
             ("~", ""),
             ("~/", ""),
@@ -283,7 +275,7 @@ mod tests {
                 (Err(err), None) => {
                     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
                 }
-                _ => panic!("expected home expansion or an error when HOME is missing"),
+                _ => panic!("expected native home expansion or a missing-home error"),
             }
         }
     }

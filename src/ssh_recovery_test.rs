@@ -45,7 +45,7 @@ struct OpenSsh {
 }
 
 impl OpenSsh {
-    fn start(root: &Path) -> Self {
+    fn start(root: &Path, deny_rename: bool) -> Self {
         for name in ["host_key", "client_key"] {
             let output = Command::new("ssh-keygen")
                 .args(["-q", "-t", "ed25519", "-N", "", "-f"])
@@ -68,11 +68,12 @@ impl OpenSsh {
                  PidFile \"{}\"\nAuthorizedKeysFile \"{}\"\n\
                  StrictModes no\nPubkeyAuthentication yes\nAuthenticationMethods publickey\n\
                  PasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\n\
-                 PermitRootLogin no\nUseDNS no\nLogLevel VERBOSE\nSubsystem sftp internal-sftp\n",
+                 PermitRootLogin no\nUseDNS no\nLogLevel VERBOSE\nSubsystem sftp internal-sftp{}\n",
                 address.port(),
                 root.join("host_key").display(),
                 root.join("sshd.pid").display(),
                 root.join("authorized_keys").display(),
+                if deny_rename { " -P posix-rename" } else { "" },
             ),
         ).unwrap();
         // OpenSSH re-execs itself and therefore requires an absolute executable path.
@@ -206,6 +207,47 @@ impl Drop for InterruptedProxy {
     }
 }
 
+fn verify_posix_rename(root: &Path, server: &OpenSsh, user: &str, available: bool) {
+    let mut session = ssh2::Session::new().unwrap();
+    session.set_tcp_stream(TcpStream::connect_timeout(&server.address, Duration::from_secs(1)).unwrap());
+    session.set_timeout(5_000);
+    session.handshake().unwrap();
+    let mut hosts = session.known_hosts().unwrap();
+    hosts.read_file(&root.join("known_hosts"), ssh2::KnownHostFileKind::OpenSSH).unwrap();
+    assert!(matches!(hosts.check("127.0.0.1", session.host_key().unwrap().0), ssh2::CheckResult::Match));
+    session.userauth_pubkey_file(user, None, &root.join("client_key"), None).unwrap();
+    let temporary = root.join("new '; touch injected; '.txt");
+    let destination = root.join("old ' file.txt");
+    fs::write(&temporary, b"new").unwrap();
+    fs::write(&destination, b"old").unwrap();
+    let result = crate::ssh::posix_rename(
+        &session, temporary.to_str().unwrap(), destination.to_str().unwrap(),
+    );
+    if !available {
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+        assert!(error.to_string().contains("posix-rename@openssh.com"));
+        assert_eq!(fs::read(&temporary).unwrap(), b"new");
+        assert_eq!(fs::read(&destination).unwrap(), b"old");
+        return;
+    }
+    result.unwrap();
+    assert!(!temporary.exists());
+    assert_eq!(fs::read(&destination).unwrap(), b"new");
+    assert!(!root.join("injected").exists());
+    fs::write(&temporary, b"retry").unwrap();
+    let directory = root.join("preserved-directory");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("keep"), b"preserved").unwrap();
+    assert!(crate::ssh::posix_rename(
+        &session, temporary.to_str().unwrap(), directory.to_str().unwrap(),
+    ).is_err());
+    assert_eq!(fs::read(&temporary).unwrap(), b"retry");
+    assert_eq!(fs::read(&destination).unwrap(), b"new");
+    assert_eq!(fs::read(directory.join("keep")).unwrap(), b"preserved");
+    assert!(!directory.join(temporary.file_name().unwrap()).exists());
+}
+
 fn apply_until_stopped(remote: RemoteSync, queue: Arc<Mutex<ActionQueue>>) {
     let (sender, receiver) = mpsc::channel();
     sender.send(true).unwrap();
@@ -222,9 +264,16 @@ fn run_recovery(root: &Path) {
     let old = b"last successful remote contents\n";
     fs::write(&local, &payload).unwrap();
     fs::write(destination.join("payload"), old).unwrap();
-    let server = OpenSsh::start(root);
+    let server = OpenSsh::start(root, false);
     let user = Command::new("id").arg("-un").output().unwrap();
     assert!(user.status.success());
+    let user = String::from_utf8(user.stdout).unwrap().trim().to_owned();
+    verify_posix_rename(root, &server, &user, true);
+    let denied_root = root.join("rename-disabled");
+    fs::create_dir(&denied_root).unwrap();
+    let denied = OpenSsh::start(&denied_root, true);
+    verify_posix_rename(&denied_root, &denied, &user, false);
+    drop(denied);
     let config = Config {
         source: SourceConfig {
             working_dir: Some(source.to_str().unwrap().into()),
@@ -235,7 +284,7 @@ fn run_recovery(root: &Path) {
         },
         target: TargetConfig {
             target_ip: Some("127.0.0.1".into()),
-            target_user: Some(String::from_utf8(user.stdout).unwrap().trim().into()),
+            target_user: Some(user),
             target_password: None,
             target_ssh_key: Some(root.join("client_key").to_str().unwrap().into()),
             target_working_dir: Some(destination.to_str().unwrap().into()),
@@ -263,7 +312,7 @@ fn run_recovery(root: &Path) {
     let partial = proxy.interrupted_bytes();
     assert!(partial > 0 && partial < payload.len() as u64, "interrupted bytes: {partial}");
     assert_eq!(fs::read(destination.join("payload")).unwrap(), old);
-    assert_eq!(queue.lock().unwrap().front().unwrap().action.path, local);
+    assert_eq!(queue.lock().unwrap().front().unwrap().unwrap().action.path, local);
     let journal = root.join(".filedrust-sync-queue.json");
     let persisted: serde_json::Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
     assert_eq!(persisted["actions"].as_array().unwrap().len(), 1);
@@ -273,15 +322,15 @@ fn run_recovery(root: &Path) {
 
     // Re-open the actual journal after dropping the first worker and its lock/session.
     let queue = Arc::new(Mutex::new(ActionQueue::open(&config).unwrap()));
-    assert_eq!(queue.lock().unwrap().front().unwrap().action.path, local);
+    assert_eq!(queue.lock().unwrap().front().unwrap().unwrap().action.path, local);
     let remote = RemoteSync::with_test_connection(config.clone(), server.address, root.join("known_hosts"));
     assert!(!remote.is_connected());
     apply_until_stopped(remote, Arc::clone(&queue));
     assert_eq!(fs::read(destination.join("payload")).unwrap(), payload);
-    assert!(queue.lock().unwrap().front().is_none());
+    assert!(queue.lock().unwrap().front().unwrap().is_none());
     drop(queue);
     let reopened = ActionQueue::open(&config).unwrap();
-    assert!(reopened.front().is_none());
+    assert!(reopened.front().unwrap().is_none());
     let persisted: serde_json::Value = serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
     assert!(persisted["actions"].as_array().unwrap().is_empty());
     eprintln!("restarted worker reconnected, replayed exact contents, and durably emptied the queue");

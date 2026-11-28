@@ -63,7 +63,7 @@ pub fn remote_sync(config: Config, all: bool) -> std::io::Result<()> {
         .pending_delete_delay()
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
     let queue = ActionQueue::open(&config)?;
-    if all && queue.front().is_some() {
+    if all && queue.front()?.is_some() {
         return Err(std::io::Error::other(
             "sync --all requires an empty pending journal; run ordinary sync first to resolve queued actions",
         ));
@@ -614,7 +614,7 @@ fn apply_queue(
         let action = queue
             .lock()
             .map_err(|_| std::io::Error::other("sync journal mutex poisoned"))?
-            .front();
+            .front()?;
         if let Some(queued) = action {
             if queued.due_at <= SystemTime::now() && Instant::now() >= retry_at {
                 match apply_with_retry(&mut remote, &queued.action) {
