@@ -1,9 +1,15 @@
 # fileDRust
 
-로컬 백업·복원 및 SSH 기반 FTP 원격 동기화 CLI.
+> Cloud의 용량은 부족하고, USB는 번거로우신가요?
+
+**딸깍 한번으로 서버, 저장장치 없이 공유 폴더처럼 사용하기 위한**
+
+로컬 백업, 복원, Handoff를 위한 SSH 기반 FTP 원격 동기화 CLI.
+
 
 ## Feature
 
+- 별도의 저장장치가 필요하지 않은 Handoff 파일 인계
 - 여러 로컬 경로에 백업하고 SHA-256으로 파일 검증
 - 백업 manifest를 이용한 검증 복원, 빈 디렉토리 보존
 - 로컬 파일을 원격 서버에 실시간 동기화
@@ -95,19 +101,6 @@ cargo run sync --all
 미완료 작업은 `.filedrust-sync-queue.json`에 남고 재시작 시 재시도합니다.
 재시도는 기록 당시가 아닌 현재 로컬 파일을 전송합니다.
 강제 종료 직전의 미기록 이벤트나 중단 중 변경은 자동 복구되지 않으므로 `--all`로 다시 비교하세요.
-
-### 장애 복구 검증
-
-아래 테스트는 임시 로컬 OpenSSH 서버를 띄워 업로드 중 연결을 끊고,
-기존 원격 파일 보존과 워커 재시작 후 전송 큐 복구를 검증합니다.
-`sshd`, `ssh-keygen`, `sh`, `id`와 공개 키 인증이 가능한 일반 사용자 계정이 필요합니다.
-외부 서버나 사용자 SSH 설정은 사용하지 않습니다.
-
-```sh
-cargo test --locked --bin fileDRust remote_sync::ssh_recovery_test::interrupted_upload_replays_durable_queue -- --ignored --exact --nocapture
-```
-
-환경 의존 테스트라 기본 실행에서는 제외되며, 명시적으로 실행했을 때 준비 실패를 건너뛰지 않습니다.
 
 
 ## Planned-Development
