@@ -69,6 +69,21 @@ pub(crate) fn sync_directory_handle(directory: &Dir) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
+pub fn filesystem_id(file: &impl std::os::fd::AsRawFd) -> io::Result<u64> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 { return Err(io::Error::last_os_error()); }
+    Ok(unsafe { stat.assume_init() }.st_dev as u64)
+}
+
+#[cfg(windows)]
+pub fn filesystem_id(file: &impl std::os::windows::io::AsRawHandle) -> io::Result<u64> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 { return Err(io::Error::last_os_error()); }
+    Ok(unsafe { info.assume_init() }.dwVolumeSerialNumber as u64)
+}
+
 pub fn validate_private_path(path: &Path, directory: bool) -> io::Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     validate_file_type(&metadata)?;

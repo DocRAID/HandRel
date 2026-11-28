@@ -73,7 +73,14 @@ enum Commands {
     Sessions,
     /// Publish a cancellation request; cannot undo an OS shutdown request.
     Cancel { session_id: String },
+    Agent { #[command(subcommand)] command: AgentCommand },
+    Push { profile: String, #[arg(long)] to: Option<String>, #[arg(long)] approve_initial: Option<String> },
+    Pull { profile: String, #[arg(long)] from: Option<String>, #[arg(long)] approve_initial: Option<String> },
+    Verify { profile: String },
 }
+
+#[derive(Subcommand, Debug)]
+enum AgentCommand { Run, Serve { #[arg(long)] peer: String } }
 
 fn resolve_backup(
     source: Option<PathBuf>,
@@ -99,17 +106,22 @@ fn resolve_backup(
 
 fn main() -> std::process::ExitCode {
     match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(code) => std::process::ExitCode::from(code),
         Err(err) => {
             eprintln!("Error: {err}");
-            std::process::ExitCode::from(if matches!(err.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied) { 2 } else { 1 })
+            std::process::ExitCode::from(handoff::error_code(&err))
         }
     }
 }
 
-fn run() -> io::Result<()> {
+fn run() -> io::Result<u8> {
     let cli = Cli::parse();
     let config_path = std::path::absolute(&cli.config)?;
+    if let Commands::Agent { command: AgentCommand::Serve { peer } } = &cli.command {
+        let config_path = fs::canonicalize(&config_path)?;
+        agent::serve_stdio(&configure::get_handoff_config(&config_path)?, &config_path, peer)?;
+        return Ok(0);
+    }
     let _log_handle = log_init(PathBuf::from("log/fileDRust.log"))?;
     trace!(
         "=============== [ Start at : {}-{}-{} {}:{}:{} ] ================",
@@ -124,7 +136,21 @@ fn run() -> io::Result<()> {
     info!("fileDRust started.");
     trace!("{:?}", &cli);
 
+    let is_pull = matches!(&cli.command, Commands::Pull { .. });
     match cli.command {
+        Commands::Agent { command: AgentCommand::Run } => {
+            let config_path = fs::canonicalize(&config_path)?; agent::interrupt_handler()?;
+            agent::run(&configure::get_handoff_config(&config_path)?, &config_path)?;
+        }
+        Commands::Agent { command: AgentCommand::Serve { .. } } => unreachable!(),
+        Commands::Push { profile, to, approve_initial } | Commands::Pull { profile, from: to, approve_initial } => {
+            let config_path = fs::canonicalize(&config_path)?; agent::interrupt_handler()?;
+            return agent::submit(&configure::get_handoff_config(&config_path)?, &config_path, &profile, to.as_deref(), is_pull, false, approve_initial, cli.json);
+        }
+        Commands::Verify { profile } => {
+            let config_path = fs::canonicalize(&config_path)?; agent::interrupt_handler()?;
+            return agent::submit(&configure::get_handoff_config(&config_path)?, &config_path, &profile, None, false, true, None, cli.json);
+        }
         Commands::Backup { source, targets } => {
             let config = match get_config(&config_path) {
                 Ok(config) => Some(config),
@@ -188,7 +214,7 @@ fn run() -> io::Result<()> {
         }
     }
 
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]

@@ -199,6 +199,7 @@ impl ActionQueue {
 }
 
 pub(crate) fn is_internal_path(path: &Path) -> bool {
+    if path.ancestors().any(crate::handoff::owned_internal) { return true; }
     match path.file_name().and_then(|name| name.to_str()) {
         Some(JOURNAL | LOCK | ".filedrust-sync-queue.tmp") => true,
         Some(name) if name.starts_with(".filedrust-download-") && name.ends_with(".tmp") => true,

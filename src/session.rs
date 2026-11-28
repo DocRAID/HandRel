@@ -37,7 +37,7 @@ impl State {
         use State::*;
         if self == next { return true; }
         match (self, next) {
-            (Created, WaitingForPeer | Connected | CancelRequested | Cancelled | Failed) => true,
+            (Created, WaitingForPeer | Connected | RetryPending | CancelRequested | Cancelled | Failed) => true,
             (WaitingForPeer | RetryPending, Connected | RetryPending | CancelRequested | Cancelled | Failed) => true,
             (Connected, Scanning | ReceiverCommitted | Acknowledged | Completed | RetryPending | Failed | CancelRequested | Cancelled) => true,
             (Scanning, NeedsApproval | Conflict | Transferring | Verifying | RetryPending | Failed | CancelRequested | Cancelled) => true,
@@ -47,6 +47,8 @@ impl State {
             (Acknowledged, Completed | RetryPending | Failed | Cancelled) => true,
             (CancelRequested, Cancelled | Conflict | Failed | Completed) => true,
             (Completed, ShutdownRequested | Failed | Cancelled) => true,
+            (Failed | Conflict | NeedsApproval, CancelRequested | Cancelled) => true,
+            (NeedsApproval, Conflict | Failed) => true,
             _ => false,
         }
     }
@@ -135,6 +137,7 @@ pub struct Session {
     pub plan_id: Option<String>,
     pub next_retry_at: Option<u64>,
     pub last_error: Option<String>,
+    pub result_code: Option<u8>,
     pub bytes: u64,
     pub changed: u64,
     pub deleted: u64,
@@ -143,6 +146,9 @@ pub struct Session {
     pub receiver_receipt: Option<Receipt>,
     pub source_ack: Option<Ack>,
     pub shutdown_outcome: Option<String>,
+    #[serde(default)]
+    pub completion_confirmed: bool,
+    pub cancel_generation: Option<u64>,
     pub history: Vec<Transition>,
 }
 impl Session {
@@ -153,8 +159,17 @@ impl Session {
             requester: request.requester.clone(), connector: request.connector.clone(), source: request.source.clone(), target: request.target.clone(),
             peer: request.peer.clone(), profile: request.profile.clone(), profile_fingerprint: None, created_at: request.created_at,
             state: State::Created, baseline_id: None, source_manifest_id: None, target_manifest_id: None, plan_id: None,
-            next_retry_at: None, last_error: None, bytes: 0, changed: 0, deleted: 0, conflicts: 0,
+            next_retry_at: None, last_error: None, result_code: None, bytes: 0, changed: 0, deleted: 0, conflicts: 0,
             shutdown_requested: request.shutdown_requested, receiver_receipt: None, source_ack: None, shutdown_outcome: None, history: Vec::new(),
+            completion_confirmed: false, cancel_generation: None,
+        })
+    }
+    pub fn exit_code(&self) -> u8 {
+        self.result_code.unwrap_or(match self.state {
+            State::Completed | State::ShutdownRequested => 0,
+            State::NeedsApproval | State::Conflict => 3,
+            State::Cancelled | State::CancelRequested => 5,
+            _ => 1,
         })
     }
     pub fn binding(&self) -> io::Result<Binding> {
@@ -227,13 +242,19 @@ impl ProfileRecord {
 pub struct Progress {
     pub schema_version: u32, pub session_id: String, pub attempt: u64, pub index: usize,
     pub plan_id: String, pub operation: Operation, pub quarantine: Option<String>, pub applied: bool,
+    pub native_path: PathBuf,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerStatus { pub schema_version: u32, pub last_seen: Option<u64>, pub last_error: Option<String> }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CancelMarker { schema_version: u32, session_id: String, created_at: u64 }
+struct CancelMarker {
+    schema_version: u32, session_id: String, created_at: u64,
+    #[serde(default = "first_generation")]
+    generation: u64,
+}
+fn first_generation() -> u64 { 1 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Immutable<T> { schema_version: u32, content: T }
@@ -303,10 +324,19 @@ impl Store {
             }
         }
     }
+    pub fn request(&self, id: &str) -> io::Result<Option<Request>> {
+        let request: Option<Request> = self.read("requests", id)?;
+        if let Some(request) = &request {
+            request.validate()?;
+            if request.session_id != id { return Err(invalid("request filename and ID differ")); }
+        }
+        Ok(request)
+    }
     pub fn submit(&self, request: &Request) -> io::Result<()> {
         request.validate()?;
-        if let Some(existing) = self.read::<Request>("requests", &request.session_id)? {
-            existing.validate()?;
+        let _lock = self.lock(&digest(&("request", &request.session_id))?)?;
+        self.cleanup_temporary("requests", &request.session_id)?;
+        if let Some(existing) = self.request(&request.session_id)? {
             if serde_json::to_vec(&existing).map_err(io::Error::other)? != serde_json::to_vec(request).map_err(io::Error::other)? {
                 return Err(invalid("session ID reused with another request"));
             }
@@ -328,16 +358,23 @@ impl Store {
             if (&old.requester, &old.connector, &old.source, &old.target, &old.peer, &old.profile, old.created_at, old.shutdown_requested)
                 != (&session.requester, &session.connector, &session.source, &session.target, &session.peer, &session.profile, session.created_at, session.shutdown_requested)
                 || session.attempt < old.attempt || session.attempt > old.attempt + 1
-                || (session.attempt == old.attempt && !old.state.allows(session.state))
+                || (old.completion_confirmed && !session.completion_confirmed && session.attempt == old.attempt)
                 || (session.attempt != old.attempt && session.state != State::Scanning) {
                 return Err(invalid("impossible session role, attempt or state transition"));
+            }
+            if session.attempt == old.attempt && !old.state.allows(session.state) {
+                let binding = session.binding()?;
+                let key = crate::handoff::baseline_key(&session.source, &session.target, &binding.profile_fingerprint)?;
+                let profile = self.profile(&key)?;
+                if session.state != State::Completed || !profile.active_commit.as_ref().is_some_and(|active| active.decision == Decision::Committed && active.binding == binding) {
+                    return Err(invalid("impossible session state transition without an authoritative committed decision"));
+                }
             }
         }
         self.write("sessions", &session.session_id, session)
     }
     pub fn transition(&self, session: &mut Session, state: State, error: Option<String>) -> io::Result<()> {
-        if session.state == state { return Ok(()); }
-        if !session.state.allows(state) { return Err(invalid("impossible session state transition")); }
+        if session.state == state { return self.save_session(session); }
         let mut next = session.clone(); next.state = state; next.last_error = error;
         let message = format!("{} {}→{} {} bytes={} changed={} deleted={} conflicts={}{}", next.session_id, next.source, next.target, state.label(),
             next.bytes, next.changed, next.deleted, next.conflicts, next.last_error.as_ref().map(|err| format!(" cause={err}")).unwrap_or_default());
@@ -367,30 +404,47 @@ impl Store {
         ids.sort(); Ok(ids)
     }
     pub fn sessions(&self) -> io::Result<Vec<Session>> {
-        self.ids("sessions")?.into_iter().map(|id| self.session(&id)?.ok_or_else(|| invalid("session disappeared during status"))).collect()
+        let mut sessions: BTreeMap<String, Session> = self.ids("sessions")?.into_iter().map(|id| self.session(&id)?.map(|saved| (id, saved)).ok_or_else(|| invalid("session disappeared during status"))).collect::<io::Result<_>>()?;
+        for id in self.ids("requests")? {
+            if sessions.contains_key(&id) { continue; }
+            let request = self.request(&id)?.ok_or_else(|| invalid("request disappeared during status"))?;
+            let mut saved = Session::new(&request)?;
+            if request.wait { saved.state = State::WaitingForPeer; }
+            sessions.insert(id, saved);
+        }
+        Ok(sessions.into_values().collect())
     }
     pub fn cancel(&self, id: &str) -> io::Result<Session> {
-        let mut session = self.session(id)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown session ID"))?;
+        let mut session = match self.session(id)? {
+            Some(saved) => saved,
+            None => Session::new(&self.request(id)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown session ID"))?)?,
+        };
         if session.state == State::ShutdownRequested { return Err(io::Error::new(io::ErrorKind::InvalidInput, "shutdown already requested; cancellation cannot undo it")); }
         if session.state == State::Completed && !session.shutdown_requested {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "transfer is already completed; no shutdown is pending"));
         }
+        let _lock = self.lock(&digest(&("cancel", id))?)?;
+        self.cleanup_temporary("cancel", id)?;
         if session.state == State::Cancelled { return Ok(session); }
-        self.write("cancel", id, &CancelMarker { schema_version: VERSION, session_id: id.into(), created_at: now() })?;
+        let generation = self.cancel_generation(id)?.unwrap_or(0).checked_add(1).ok_or_else(|| invalid("cancellation generation exhausted"))?;
+        self.write("cancel", id, &CancelMarker { schema_version: VERSION, session_id: id.into(), created_at: now(), generation })?;
         session.state = State::CancelRequested;
         Ok(session)
     }
-    pub fn cancelled(&self, id: &str) -> io::Result<bool> {
+    pub fn cancelled(&self, id: &str) -> io::Result<bool> { Ok(self.cancel_generation(id)?.is_some()) }
+    pub fn cancel_generation(&self, id: &str) -> io::Result<Option<u64>> {
         let marker: Option<CancelMarker> = self.read("cancel", id)?;
         if let Some(marker) = marker {
-            if marker.schema_version != VERSION || marker.session_id != id { return Err(invalid("invalid cancellation marker")); }
-            return Ok(true);
+            if marker.schema_version != VERSION || marker.session_id != id || marker.generation == 0 { return Err(invalid("invalid cancellation marker")); }
+            return Ok(Some(marker.generation));
         }
-        Ok(false)
+        Ok(None)
     }
     pub fn put_immutable<T: Serialize + DeserializeOwned>(&self, namespace: &str, content: &T) -> io::Result<String> {
         if !matches!(namespace, "manifests" | "plans") { return Err(invalid("not an immutable namespace")); }
         let id = digest(content)?;
+        let _lock = self.lock(&digest(&("immutable", namespace, &id))?)?;
+        self.cleanup_temporary(namespace, &id)?;
         if let Some(old) = self.read::<Immutable<T>>(namespace, &id)? {
             if old.schema_version != VERSION || digest(&old.content)? != id { return Err(invalid("immutable state digest/version mismatch")); }
         } else {
@@ -413,7 +467,7 @@ impl Store {
         if baseline(&old) != baseline(record) {
             let active = record.active_commit.as_ref().ok_or_else(|| invalid("Baseline change requires a committed decision"))?;
             if active.decision != Decision::Committed || baseline(record) != Some((active.binding.session_id.clone(), active.binding.manifest_id.clone()))
-                || active.binding.parent_baseline_id != old.baseline.as_ref().map(|baseline| baseline.manifest_id.clone()) {
+                || active.binding.parent_baseline_id != old.baseline.as_ref().map(|baseline| baseline.session_id.clone()) {
                 return Err(invalid("Baseline advance does not match the committed binding"));
             }
         }
@@ -436,6 +490,7 @@ impl Store {
     pub fn peer(&self, peer: &str, error: Option<String>) -> io::Result<()> {
         if !valid_id(peer) { return Err(invalid("invalid peer ID")); }
         let key = digest(&peer)?;
+        let _lock = self.lock(&digest(&("peer", peer))?)?; self.cleanup_temporary("peers", &key)?;
         let previous: Option<PeerStatus> = self.read("peers", &key)?;
         if previous.as_ref().is_some_and(|old| old.schema_version != VERSION) { return Err(invalid("unknown peer status version")); }
         self.write("peers", &key, &PeerStatus { schema_version: VERSION,
@@ -470,11 +525,18 @@ impl Store {
         if plan.operations.get(progress.index) != Some(&progress.operation) {
             return Err(invalid("progress operation differs from immutable plan"));
         }
+        let normalized = progress.native_path.components().map(|component| match component {
+            std::path::Component::Normal(name) => name.to_str().map(|name| unicode_normalization::UnicodeNormalization::nfc(name).collect::<String>()).ok_or_else(|| invalid("non-UTF8 journal path")),
+            _ => Err(invalid("journal path is not relative")),
+        }).collect::<io::Result<Vec<_>>>()?.join("/");
+        if normalized != progress.operation.path { return Err(invalid("journal native path differs from approved wire path")); }
+        if let Some(name) = &progress.quarantine { storage::validate_component(std::ffi::OsStr::new(name))?; }
         Ok(())
     }
     pub fn save_progress(&self, session: &Session, progress: &Progress) -> io::Result<()> {
         self.validate_progress(session, progress)?;
         let path = self.progress_path(session, progress.index, true)?;
+        Self::cleanup_file(&path.with_extension("tmp"))?;
         storage::write_json(&path, progress).map_err(Into::into)
     }
     pub fn progress(&self, session: &Session, index: usize) -> io::Result<Option<Progress>> {
@@ -488,6 +550,17 @@ impl Store {
         if progress.index != index { return Err(invalid("progress filename/index mismatch")); }
         self.validate_progress(session, &progress)?;
         Ok(Some(progress))
+    }
+    /// Caller holds the matching profile/session lock; immutable objects use their own lock.
+    pub fn cleanup_temporary(&self, namespace: &str, id: &str) -> io::Result<()> {
+        Self::cleanup_file(&self.path(namespace, id)?.with_extension("tmp"))
+    }
+    fn cleanup_file(path: &Path) -> io::Result<()> {
+        match platform::validate_private_path(path, false) {
+            Ok(()) => fs::remove_file(path),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -565,7 +638,7 @@ mod tests {
             expected_old: None, new: Some(crate::handoff::Entry { kind: crate::handoff::EntryKind::Directory, size: 0, sha256: None, unix_mode: None }) };
         let plan = Plan { operations: vec![operation.clone()], conflicts: Vec::new(), expected_manifest: BTreeMap::new(), approval_digest: "0".repeat(64) };
         let plan_id = store.put_immutable("plans", &plan).unwrap(); session.plan_id = Some(plan_id.clone());
-        let mut progress = Progress { schema_version: 1, session_id: session.session_id.clone(), attempt: 1, index: 0, plan_id, operation, quarantine: None, applied: false };
+        let mut progress = Progress { schema_version: 1, session_id: session.session_id.clone(), attempt: 1, index: 0, plan_id, operation, quarantine: None, applied: false, native_path: "empty".into() };
         store.save_progress(&session, &progress).unwrap();
         assert!(!fixture.store().progress(&session, 0).unwrap().unwrap().applied);
         progress.attempt = 2; assert!(store.save_progress(&session, &progress).is_err());

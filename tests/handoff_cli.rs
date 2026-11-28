@@ -30,7 +30,7 @@ remote_path = "./peer"
         Command::new(env!("CARGO_BIN_EXE_fileDRust")).args(args).current_dir(&self.0).output().unwrap()
     }
     fn seed(&self) {
-        for path in ["state", "state/sessions", "state/cancel", "state/peers"] { private_dir(&self.0.join(path)); }
+        for path in ["state", "state/sessions", "state/cancel", "state/peers", "state/locks"] { private_dir(&self.0.join(path)); }
         let session = serde_json::json!({"schema_version":1,"session_id":ID,"attempt":1,"requester":"a","connector":"a","source":"a","target":"b","peer":"b","profile":"dev",
             "profile_fingerprint":null,"created_at":1,"state":"CREATED","baseline_id":null,"source_manifest_id":null,"target_manifest_id":null,"plan_id":null,"next_retry_at":null,
             "last_error":null,"bytes":0,"changed":0,"deleted":0,"conflicts":0,"shutdown_requested":false,"receiver_receipt":null,"source_ack":null,"shutdown_outcome":null,"history":[]});
@@ -105,4 +105,19 @@ fn malformed_or_unknown_state_never_becomes_empty_history() {
     }
     let output = fixture.run(&["cancel", "../outside", "--json"]); assert_eq!(output.status.code(), Some(2));
     assert_eq!(fs::read_dir(fixture.0.join("state/cancel")).unwrap().count(), 0);
+}
+
+#[test]
+fn absent_agent_retains_cancellable_request_without_claiming_completion() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["push", "dev", "--json"]); assert_eq!(output.status.code(), Some(1));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["state"], "CREATED"); assert!(result["error"].as_str().unwrap().contains("AgentUnavailable"));
+    let id = result["session_id"].as_str().unwrap();
+    assert!(fixture.0.join(format!("state/requests/{id}.json")).is_file());
+    let output = fixture.run(&["sessions", "--json"]);
+    let sessions: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap(); assert_eq!(sessions[0]["session_id"], id);
+    let output = fixture.run(&["cancel", id, "--json"]); assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap(); assert_eq!(result["state"], "CANCEL_REQUESTED");
+    assert!(!fixture.0.join(format!("state/sessions/{id}.json")).exists()); assert!(!fixture.0.join("work").exists());
 }

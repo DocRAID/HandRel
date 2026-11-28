@@ -1,5 +1,5 @@
 use crate::configure::DeletePolicy;
-use crate::handoff::{invalid, is_digest, Conflict, Entry, Manifest};
+use crate::handoff::{invalid, is_digest, Entry, Manifest};
 use crate::session::{Ack, BaselinePointer, Binding, Decision, Receipt, Request, Session, State};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -38,6 +38,7 @@ pub struct SessionInfo {
     pub baseline_id: Option<String>, pub source_manifest_id: Option<String>, pub target_manifest_id: Option<String>,
     pub plan_id: Option<String>, pub receipt: Option<Receipt>, pub source_ack: Option<Ack>,
     pub decision: Option<Decision>, pub baseline: Option<BaselinePointer>, pub shutdown_outcome: Option<String>,
+    pub result_code: Option<u8>, pub error: Option<String>, pub completion_confirmed: bool,
 }
 impl From<&Session> for SessionInfo {
     fn from(session: &Session) -> Self {
@@ -45,7 +46,8 @@ impl From<&Session> for SessionInfo {
             fingerprint: session.profile_fingerprint.clone(), baseline_id: session.baseline_id.clone(),
             source_manifest_id: session.source_manifest_id.clone(), target_manifest_id: session.target_manifest_id.clone(),
             plan_id: session.plan_id.clone(), receipt: session.receiver_receipt.clone(), source_ack: session.source_ack.clone(),
-            decision: None, baseline: None, shutdown_outcome: session.shutdown_outcome.clone() }
+            decision: None, baseline: None, shutdown_outcome: session.shutdown_outcome.clone(),
+            result_code: session.result_code, error: session.last_error.clone(), completion_confirmed: session.completion_confirmed }
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,7 +63,7 @@ pub enum Body {
     ScanPage { cursor: u64, entries: Option<Vec<ManifestItem>>, done: bool },
     Page { entries: Vec<ManifestItem>, next: Option<u64> },
     Prepare { source_manifest_id: String, target_manifest_id: String, baseline_id: Option<String>, approval: Option<String> },
-    Prepared { plan_id: String, approval_digest: String, conflicts: Vec<Conflict>, needs_approval: bool },
+    Prepared { plan_id: String, approval_digest: String, conflicts: u64, needs_approval: bool },
     ReadChunk { mapping: String, path: String, offset: u64, length: u32 },
     WriteChunk { mapping: String, path: String, offset: u64, length: u32 },
     Chunk { length: u32, complete: bool },
@@ -73,9 +75,10 @@ pub enum Body {
     Receipt { receipt: Receipt },
     Acknowledge { receipt: Receipt, source_ack: Option<Ack> },
     Ack { source_ack: Ack },
-    Confirm { binding: Binding },
-    Confirmed { binding: Binding },
-    AbortAttempt { binding: Binding },
+    Confirm { binding: Binding, source_result: Option<u8> },
+    Confirmed { binding: Binding, result_code: u8, error: Option<String> },
+    AbortAttempt { binding: Binding, finished: bool },
+    AbortReady { binding: Binding },
     Aborted {},
     Status {},
     Cancel {},

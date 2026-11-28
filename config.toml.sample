@@ -24,7 +24,7 @@ source = "./source"
 targets = ["./target1", "./target2"]
 
 # Handoff configuration is independent of the legacy tables above.
-# The schema is available before the Agent/transfer commands; registration is TOML-only.
+# Both PCs must run `agent run`; registration is TOML-only, with reciprocal profiles.
 # New local relative paths are based on this config's parent, not the process CWD.
 # Device IDs identify PCs, never permanent Source/Target roles.
 [device]
@@ -49,6 +49,10 @@ known_hosts = "~/.ssh/known_hosts"
 # Install with the native sshd argument quoting for that OS; deny forwarding, PTY and arbitrary shell.
 # Do not retain an unrestricted authorized_keys entry for this same key.
 # Windows OpenSSH binding must not rely on ExposeAuthInfo, AcceptEnv or AuthorizedKeysCommand.
+# Unix example for paths containing spaces: command="'/opt/file DRust' --config '/home/alice/pc b.toml' agent serve --peer pc-a"
+# Windows uses native quoted executable/config arguments, escaped again inside authorized_keys command="...".
+# `push dev` makes this PC Source; `pull dev` makes the peer Source, regardless of connect.
+# A missing Agent/offline transfer is never reported as completed; status retains the request ID.
 
 [profiles.dev]
 peer = "pc-b"

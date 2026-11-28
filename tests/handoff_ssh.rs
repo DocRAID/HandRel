@@ -1,0 +1,36 @@
+mod support;
+use std::fs;
+use support::Lab;
+
+#[test]
+#[ignore = "requires system sshd, ssh-keygen and public-key login for the native user"]
+fn verified_push_pull_with_either_connector() {
+    for connector in ["a", "b"] {
+        let lab = Lab::new(connector);
+        fs::create_dir(lab.root.join("a")).unwrap(); fs::create_dir(lab.root.join("a/empty")).unwrap();
+        let payload: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        fs::write(lab.root.join("a/자료 ' résumé.txt"), &payload).unwrap(); fs::write(lab.root.join("a/tracked"), b"tracked").unwrap();
+        let _a = lab.agent("a"); let _b = lab.agent("b");
+        let (code, first) = lab.cli("a", &["push", "dev"]); assert_eq!(code, 3, "{first}; {}", lab.logs());
+        assert_eq!(first["state"], "NEEDS_APPROVAL"); assert!(!lab.root.join("b").exists());
+        let digest = first["error"].as_str().unwrap().split_whitespace().last().unwrap().to_owned(); assert_eq!(digest.len(), 64);
+        let (code, first) = lab.cli("a", &["push", "dev", "--approve-initial", &digest]); assert_eq!(code, 0, "{first}; {}", lab.logs());
+        assert_eq!(first["state"], "COMPLETED"); assert_eq!(fs::read(lab.root.join("b/자료 ' résumé.txt")).unwrap(), payload); assert!(lab.root.join("b/empty").is_dir());
+        let unchanged = fs::metadata(lab.root.join("b/자료 ' résumé.txt")).unwrap();
+        fs::remove_file(lab.root.join("a/tracked")).unwrap(); fs::write(lab.root.join("a/new"), b"new").unwrap();
+        let (code, pulled) = lab.cli("b", &["pull", "dev"]); assert_eq!(code, 0, "{pulled}; {}", lab.logs());
+        assert_eq!(pulled["source"], "a"); assert_eq!(pulled["target"], "b"); assert!(!lab.root.join("b/tracked").exists());
+        assert_eq!(fs::read(lab.root.join("b/new")).unwrap(), b"new");
+        let now = fs::metadata(lab.root.join("b/자료 ' résumé.txt")).unwrap(); assert_eq!(unchanged.modified().unwrap(), now.modified().unwrap());
+        #[cfg(unix)] { use std::os::unix::fs::MetadataExt; assert_eq!(unchanged.ino(), now.ino()); }
+        fs::write(lab.root.join("b/new"), b"reverse").unwrap();
+        let (code, reverse) = lab.cli("b", &["push", "dev"]); assert_eq!(code, 0, "{reverse}; {}", lab.logs());
+        assert_eq!(reverse["source"], "b"); assert_eq!(fs::read(lab.root.join("a/new")).unwrap(), b"reverse");
+        assert_eq!(lab.cli("a", &["verify", "dev"]).0, 0, "{}", lab.logs());
+        fs::write(lab.root.join("a/new"), b"own-a").unwrap(); fs::write(lab.root.join("b/new"), b"own-b").unwrap();
+        let (code, conflict) = lab.cli("a", &["push", "dev"]); assert_eq!(code, 3, "{conflict}; {}", lab.logs());
+        assert_eq!(fs::read(lab.root.join("a/new")).unwrap(), b"own-a"); assert_eq!(fs::read(lab.root.join("b/new")).unwrap(), b"own-b");
+        let baselines = |device: &str| { let mut paths: Vec<_> = fs::read_dir(lab.root.join(format!("state-{device}/baselines"))).unwrap().map(|entry| entry.unwrap().path()).collect(); paths.sort(); paths.into_iter().map(|path| serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap()["baseline"].clone()).collect::<Vec<_>>() };
+        assert_eq!(baselines("a"), baselines("b"));
+    }
+}

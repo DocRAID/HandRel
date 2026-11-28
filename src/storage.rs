@@ -240,6 +240,39 @@ pub fn publish_entry(
     publish_entry_using(source_parent, source_name, destination_parent, destination_name, sync_parents)
 }
 
+/// Publish a prepared entry without ever replacing a concurrently created name.
+pub fn publish_new_entry(source: &Dir, source_name: &OsStr, destination: &Dir, destination_name: &OsStr) -> Result<(), PublishError> {
+    let rename = || -> io::Result<()> {
+        validate_component(source_name)?;
+        validate_component(destination_name)?;
+        let metadata = source.symlink_metadata(source_name)?;
+        validate_cap_metadata(&metadata)?;
+        #[cfg(unix)]
+        if metadata.is_dir() { crate::platform::sync_directory_handle(&open_dir_nofollow(source, source_name)?)?; }
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::ffi::OsStrExt;
+            let source_name = std::ffi::CString::new(source_name.as_bytes()).map_err(|_| invalid("NUL filename"))?;
+            let destination_name = std::ffi::CString::new(destination_name.as_bytes()).map_err(|_| invalid("NUL filename"))?;
+            #[cfg(target_os = "linux")]
+            let result = unsafe { libc::renameat2(source.as_raw_fd(), source_name.as_ptr(), destination.as_raw_fd(), destination_name.as_ptr(), libc::RENAME_NOREPLACE) };
+            #[cfg(target_os = "macos")]
+            let result = unsafe { libc::renameatx_np(source.as_raw_fd(), source_name.as_ptr(), destination.as_raw_fd(), destination_name.as_ptr(), libc::RENAME_EXCL) };
+            if result != 0 { return Err(io::Error::last_os_error()); }
+        }
+        #[cfg(windows)]
+        {
+            let source = pin_directory(source)?;
+            let destination = pin_directory(destination)?;
+            native_rename(&source, source_name, &destination, destination_name, false)?;
+        }
+        Ok(())
+    };
+    rename().map_err(PublishError::NotPublished)?;
+    sync_parents(source, destination).map_err(PublishError::PublishedDurabilityUnknown)
+}
+
 fn sync_parents(source: &Dir, destination: &Dir) -> io::Result<()> {
     #[cfg(unix)]
     {

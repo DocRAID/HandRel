@@ -8,7 +8,7 @@ SSH 기반의 파일 백업·복원 및 **작업 인계(Handoff)** 를 지원하
 
 ## Feature
 
-- 별도의 저장장치가 필요하지 않은 Handoff 파일 인계
+- 두 PC의 Agent 사이 Push/Pull 인계, 공통 Baseline 충돌 보호와 SHA-256 완료 검증
 - 여러 로컬 경로에 백업하고 SHA-256으로 파일 검증
 - 백업 manifest를 이용한 검증 복원, 빈 디렉토리 보존
 - 로컬 파일을 원격 서버에 실시간 동기화
@@ -23,8 +23,10 @@ SSH 기반의 파일 백업·복원 및 **작업 인계(Handoff)** 를 지원하
 
 - 원격 동기화 필수 : `[source]`, `[target]`, `[system]`
 - 로컬 백업 설정 :  `[backup]`
-- Handoff Peer/Profile 설정 : `config.toml.sample` 주석 참고(전송 명령은 후속 구현)
-`status`, `sessions`, `cancel <SESSION_ID>`로 저장된 상태를 조회·취소 요청할 수 있습니다. `--json`은 stdout을 JSON 결과 전용으로 둡니다.
+- Handoff Peer/Profile 설정 : `config.toml.sample` 주석 참고
+
+양쪽에서 `agent run`을 실행하고, 한쪽 Connector의 전용 SSH 키를 상대 OpenSSH의 `agent serve --peer <기기 ID>` forced command에 바인딩합니다. forwarding·PTY·임의 shell은 금지하며 경로/인자는 서버 OS 문법으로 인용합니다.
+`status`, `sessions`, `cancel <SESSION_ID>`는 내구 상태 조회·취소 요청입니다. `--json` stdout은 JSON 전용입니다.
 
 `sync`는 설정 파일이 없거나 읽기·파싱에 실패하면 오류를 출력하고 실패 코드로 종료합니다.
 경로를 모두 지정한 로컬 백업·복원은 설정 파일 없이 실행할 수 있습니다.
@@ -33,7 +35,7 @@ SSH 기반의 파일 백업·복원 및 **작업 인계(Handoff)** 를 지원하
 # Example config.toml
 
 [source]
-working_dir = "/home/user"              # 기본 경로
+working_dir = "./workspace"            # 기본 경로
 path_list = ["./data"]                  # 감시 대상 (working_dir의 상대 경로로 기입이 가능하며 여러 파일을 지정할 수 있습니다.
 reflect_temporary_file = false          # 임시 파일 & 스왑 파일 감시 여부
 reflect_delete = false                  # 로컬 삭제 파일, 원격 삭제 여부
@@ -42,9 +44,9 @@ pending_delete_time = "1h"              # (reflect_delete = true 시)원격 삭�
 [target]
 target_ip = "192.168.~.~"               # 원격 서버 주소
 target_user = "backup"                  # ssh/ftp 인증 유저
-target_password = "password"            # 옵션 1 : password 인증
-target_ssh_key = "~/.ssh/id_ed12345"    # 옵션 2 : ssh key 인증
-target_working_dir = "/home/backup/files"   # 원격 동기화 위치
+# target_password = "password"          # 비밀번호를 명시하면 키보다 우선
+target_ssh_key = "~/.ssh/id_ed25519"
+target_working_dir = "./files"          # 원격 동기화 위치
 
 [system]
 applier_thread = 3                      # 병렬 처리 스레드 수
@@ -84,6 +86,20 @@ manifest가 없는 이전 백업은 원본에서 다시 백업해야 합니다.
 과거 세대는 자동 삭제하지 않으므로 전체 복사본을 보관할 여유 공간이 필요합니다.
 강제 종료로 남은 미완료 세대는 최신 백업으로 선택되지 않으며, manifest가 없으면 복원할 수 없습니다.
 심볼릭 링크·특수파일·UTF-8이 아닌 상대 경로와 원본·대상 경로 중첩은 지원하지 않습니다.
+
+### PC 간 인계
+
+```sh
+fileDRust --config pc-a.toml agent run  # 양쪽 PC에서 각각 실행
+fileDRust push dev                     # local Source → peer Target
+fileDRust push dev --approve-initial <출력된 SHA-256 digest>
+fileDRust pull dev                     # peer Source → local Target
+fileDRust verify dev                   # 파일/Baseline 변경 없이 전체 비교
+fileDRust --json status
+fileDRust cancel <SESSION_ID>
+```
+
+첫 인계는 snapshot digest 승인이 필요합니다. 독립적인 Target 변경·출처 불명 파일은 덮거나 삭제하지 않습니다. Git 작업을 멈춘 뒤 실행하세요. UID/GID·ACL·xattr은 전송하지 않으며 POSIX 권한은 양쪽 지원 시만 비교합니다. 완료는 OS sync/write-through 성공 기준이며 물리 전원 장애의 절대 보장은 아닙니다.
 
 ### 원격 동기화
 

@@ -169,8 +169,7 @@ pub fn serve<S: Read + Write>(
                 if let Body::WriteChunk { length, .. } = &request.body { protocol::read_chunk(stream, &mut buffer, *length)?; }
                 match handler(&request, negotiated, &mut buffer) {
                     Ok(body) => body,
-                    Err(err) => Body::Error { code: if matches!(err.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData) { 2 } else { 1 },
-                        retryable: matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe), message: err.to_string() },
+                    Err(err) => Body::Error { code: handoff::error_code(&err), retryable: handoff::retryable(&err), message: err.to_string() },
                 }
             }
         };
@@ -218,6 +217,825 @@ pub fn write_file_chunk(file: &mut File, offset: u64, bytes: &[u8], expected_siz
     let complete = offset + bytes.len() as u64 == expected_size;
     if complete { file.flush()?; file.sync_all()?; }
     Ok(complete)
+}
+
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn interrupt_handler() -> io::Result<()> {
+    ctrlc::set_handler(|| STOP.store(true, std::sync::atomic::Ordering::SeqCst)).map_err(io::Error::other)
+}
+fn require_agent(store: &Store) -> io::Result<()> {
+    match store.lock("agent") {
+        Ok(_) => Err(io::Error::new(io::ErrorKind::NotConnected, "AgentUnavailable: run agent run on this PC")),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+struct Incoming { header: protocol::ManifestHeader, manifest: handoff::Manifest, cursor: u64 }
+pub struct Engine<'a> {
+    config: &'a HandoffConfig, config_path: &'a Path, store: &'a Store, peer: &'a str,
+    pub request: session::Request, pub session: session::Session, pub key: String,
+    _lock: session::Lock, modes: bool, scan: Option<Scan>, incoming: Option<Incoming>,
+    plan: Option<handoff::Plan>, target: Option<handoff::TargetTransaction>,
+    reader: Option<(String, String, File, u64)>,
+}
+impl<'a> Engine<'a> {
+    pub fn open(config: &'a HandoffConfig, config_path: &'a Path, store: &'a Store, peer: &'a str, mut request: session::Request, attempt: u64, negotiated: &Negotiated) -> io::Result<Self> {
+        use session::{Decision, State};
+        request.validate()?;
+        let profile = config.profiles.get(&request.profile).filter(|profile| profile.peer == peer).ok_or_else(|| handoff::failure(2, "unapproved profile/peer relationship"))?;
+        if request.source == request.target || ![&request.source, &request.target].contains(&&config.device.name) || ![&request.source, &request.target].contains(&&peer.to_owned()) {
+            return Err(handoff::failure(2, "session identities do not match this authenticated pair"));
+        }
+        let connector = if config.peers[peer].connect { &config.device.name } else { &negotiated.peer.device };
+        if &request.connector != connector { return Err(handoff::failure(2, "session Connector contradicts reciprocal configuration")); }
+        if request.shutdown_requested { return Err(handoff::failure(2, "Source shutdown is not enabled by the current command contract")); }
+        let fingerprint = negotiated.fingerprints.get(&request.profile).ok_or_else(|| handoff::failure(2, "profile was not negotiated"))?.clone();
+        let key = handoff::baseline_key(&request.source, &request.target, &fingerprint)?;
+        let lock = store.lock(&key)?;
+        store.cleanup_temporary("baselines", &key)?;
+        store.cleanup_temporary("sessions", &request.session_id)?;
+        request.peer = peer.into();
+        if request.requester == config.device.name && store.request(&request.session_id)?.is_none() {
+            return Err(handoff::failure(2, "peer cannot invent a locally requested session"));
+        }
+        store.submit(&request)?;
+        let record = store.profile(&key)?;
+        if record.active_commit.as_ref().is_some_and(|active| active.binding.session_id != request.session_id && !matches!(active.decision, Decision::Committed | Decision::Aborted)) {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "BUSY: another profile commit is unresolved"));
+        }
+        let mut saved = match store.session(&request.session_id)? { Some(saved) => saved, None => session::Session::new(&request)? };
+        if saved.profile_fingerprint.as_ref().is_some_and(|old| old != &fingerprint) { return Err(handoff::failure(2, "profile fingerprint changed during a session")); }
+        if attempt == saved.attempt + 1 {
+            if store.cancelled(&saved.session_id)? || !record.active_commit.as_ref().is_some_and(|active| active.binding.session_id == saved.session_id && active.binding.attempt == saved.attempt && active.decision == Decision::Aborted) {
+                return Err(handoff::failure(2, "new attempt requires a mutually aborted previous attempt"));
+            }
+            saved.attempt = attempt; saved.state = State::Scanning; saved.source_manifest_id = None; saved.target_manifest_id = None;
+            saved.plan_id = None; saved.receiver_receipt = None; saved.source_ack = None; saved.result_code = None; saved.last_error = None;
+            saved.bytes = 0; saved.changed = 0; saved.deleted = 0; saved.conflicts = 0; saved.completion_confirmed = false;
+        } else if attempt != saved.attempt { return Err(handoff::failure(2, "stale session attempt")); }
+        saved.profile_fingerprint = Some(fingerprint);
+        if let Some(active) = record.active_commit.as_ref().filter(|active| active.binding.session_id == saved.session_id && active.binding.attempt == saved.attempt) {
+            if saved.source_manifest_id.as_ref() != Some(&active.binding.manifest_id) || saved.baseline_id != active.binding.parent_baseline_id { return Err(invalid("profile/session commit binding differs")); }
+            saved.receiver_receipt = active.receipt.clone(); saved.source_ack = active.source_ack.clone();
+        }
+        store.save_session(&saved)?;
+        if matches!(saved.state, State::Created | State::WaitingForPeer | State::RetryPending) {
+            saved.result_code = None; saved.next_retry_at = None;
+            store.transition(&mut saved, State::Connected, None)?;
+        }
+        let _ = profile;
+        Ok(Self { config, config_path, store, peer, request, session: saved, key, _lock: lock, modes: negotiated.unix_mode,
+            scan: None, incoming: None, plan: None, target: None, reader: None })
+    }
+    fn source(&self) -> bool { self.session.source == self.config.device.name }
+    fn check_cancel(&self) -> io::Result<()> {
+        if STOP.load(std::sync::atomic::Ordering::SeqCst) { return Err(io::Error::new(io::ErrorKind::NotConnected, "Agent stopping; durable session retained")); }
+        if self.store.cancelled(&self.session.session_id)? { return Err(handoff::failure(5, "session cancellation requested")); }
+        Ok(())
+    }
+    pub fn info(&self) -> io::Result<protocol::SessionInfo> {
+        let record = self.store.profile(&self.key)?; let mut info = protocol::SessionInfo::from(&self.session);
+        if let Some(active) = record.active_commit.filter(|active| active.binding.session_id == self.session.session_id && active.binding.attempt == self.session.attempt) {
+            info.decision = Some(active.decision); info.receipt = active.receipt; info.source_ack = active.source_ack;
+        }
+        info.baseline = record.baseline;
+        if !matches!(info.state, session::State::ShutdownRequested | session::State::Cancelled) && self.store.cancelled(&self.session.session_id)? { info.state = session::State::CancelRequested; }
+        Ok(info)
+    }
+    fn scan_begin(&mut self, incoming: Option<protocol::ManifestHeader>) -> io::Result<Body> {
+        self.check_cancel()?;
+        if let Some(header) = incoming {
+            let expected: BTreeSet<_> = self.config.profiles[&self.session.profile].paths.iter().map(|path| path.id.as_str()).collect();
+            if !handoff::is_digest(&header.manifest_id) || header.mappings.len() != expected.len() || header.mappings.iter().map(String::as_str).collect::<BTreeSet<_>>() != expected {
+                return Err(handoff::failure(2, "incoming manifest header is not scoped to approved mappings"));
+            }
+            let manifest = header.mappings.iter().map(|mapping| (mapping.clone(), BTreeMap::new())).collect();
+            self.incoming = Some(Incoming { header: header.clone(), manifest, cursor: 0 });
+            return Ok(Body::ScanInfo { header });
+        }
+        if self.session.state == session::State::Connected { self.store.transition(&mut self.session, session::State::Scanning, None)?; }
+        let scan = handoff::scan_owned(self.config, self.config_path, self.store, &self.session.profile, self.source(), self.modes)?;
+        let id = self.store.put_immutable("manifests", &scan.manifest)?;
+        let header = protocol::ManifestHeader { manifest_id: id, mappings: scan.manifest.keys().cloned().collect(), entries: scan.manifest.values().map(|entries| entries.len() as u64).sum() };
+        self.scan = Some(scan); self.reader = None;
+        Ok(Body::ScanInfo { header })
+    }
+    fn scan_page(&mut self, cursor: u64, entries: Option<Vec<protocol::ManifestItem>>, done: bool) -> io::Result<Body> {
+        self.check_cancel()?;
+        if let Some(entries) = entries {
+            let incoming = self.incoming.as_mut().ok_or_else(|| invalid("no incoming manifest"))?;
+            if cursor != incoming.cursor || entries.len() > protocol::MAX_PAGE { return Err(invalid("incoming manifest page cursor/size mismatch")); }
+            for item in entries {
+                handoff::validate_wire_path(&item.path, cfg!(windows))?;
+                let map = incoming.manifest.get_mut(&item.mapping).ok_or_else(|| invalid("unknown incoming mapping"))?;
+                if map.insert(item.path, item.entry).is_some() { return Err(invalid("duplicate incoming manifest entry")); }
+                incoming.cursor = incoming.cursor.checked_add(1).ok_or_else(|| invalid("manifest cursor overflow"))?;
+                if incoming.cursor > incoming.header.entries { return Err(invalid("incoming manifest exceeds declared length")); }
+            }
+            if done {
+                if incoming.cursor != incoming.header.entries { return Err(invalid("incomplete incoming manifest")); }
+                handoff::validate_manifest(&incoming.manifest, cfg!(windows))?;
+                if !self.modes && incoming.manifest.values().flat_map(|entries| entries.values()).any(|entry| entry.unix_mode.is_some()) { return Err(handoff::failure(2, "unsupported attributes in manifest")); }
+                let id = self.store.put_immutable("manifests", &incoming.manifest)?;
+                if id != incoming.header.manifest_id { return Err(handoff::failure(4, "incoming manifest digest mismatch")); }
+                self.incoming = None;
+            }
+            Ok(Body::Applied {})
+        } else {
+            let scan = self.scan.as_ref().ok_or_else(|| invalid("scan_begin required"))?;
+            let (entries, next) = protocol::manifest_page(&scan.manifest, cursor)?;
+            Ok(Body::Page { entries, next })
+        }
+    }
+    fn active(&self) -> io::Result<Option<session::ActiveCommit>> {
+        Ok(self.store.profile(&self.key)?.active_commit.filter(|active| active.binding.session_id == self.session.session_id && active.binding.attempt == self.session.attempt))
+    }
+    pub fn prepare(&mut self, source_id: &str, target_id: &str, baseline_id: Option<String>, approval: Option<String>) -> io::Result<Body> {
+        use session::{ActiveCommit, Decision, State};
+        self.check_cancel()?;
+        let source: handoff::Manifest = self.store.immutable("manifests", source_id)?;
+        let target: handoff::Manifest = self.store.immutable("manifests", target_id)?;
+        handoff::validate_manifest(&source, !self.source() && cfg!(windows))?;
+        handoff::validate_manifest(&target, cfg!(windows))?;
+        let baseline_pointer = self.store.profile(&self.key)?.baseline;
+        let current_baseline = baseline_pointer.as_ref().map(|pointer| pointer.session_id.clone());
+        if current_baseline != baseline_id { return Err(handoff::failure(2, "Baseline pointers differ; recover pending completion before a new session")); }
+        if self.session.source_manifest_id.as_ref().is_some_and(|old| old != source_id) { return Err(handoff::failure(4, "Source snapshot changed; abort previous attempt before rescanning")); }
+        let fingerprint = self.session.profile_fingerprint.as_deref().unwrap();
+        let baseline: Option<handoff::Manifest> = baseline_pointer.as_ref().map(|pointer| self.store.immutable("manifests", &pointer.manifest_id)).transpose()?;
+        if self.source() && self.scan.as_ref().map(|scan| handoff::digest(&scan.manifest)).transpose()?.as_deref() != Some(source_id) {
+            return Err(handoff::source_changed("Source snapshot/index differs from prepared manifest"));
+        }
+        let mut plan = handoff::plan_changes(baseline.as_ref(), &source, &target, self.config.profiles[&self.session.profile].delete_policy);
+        plan.approval_digest = handoff::approval_digest(&self.session.source, &self.session.target, fingerprint, &source, &target)?;
+        self.session.changed = plan.operations.iter().filter(|operation| matches!(operation.kind, handoff::OperationKind::PutFile | handoff::OperationKind::CreateDir)).count() as u64;
+        self.session.deleted = plan.operations.iter().filter(|operation| matches!(operation.kind, handoff::OperationKind::DeleteFile | handoff::OperationKind::DeleteDir)).count() as u64;
+        self.session.conflicts = plan.conflicts.len() as u64;
+        self.session.source_manifest_id = Some(source_id.into()); self.session.target_manifest_id = Some(target_id.into()); self.session.baseline_id = baseline_id;
+        if self.request.verify_only {
+            self.session.plan_id = None;
+            self.store.save_session(&self.session)?;
+            if source != target { return Err(handoff::failure(4, "verification only: Source and Target manifests differ; no files or Baseline changed")); }
+            self.store.transition(&mut self.session, State::Verifying, None)?;
+            return Ok(Body::Prepared { plan_id: String::new(), approval_digest: plan.approval_digest, conflicts: 0, needs_approval: false });
+        }
+        let plan_id = self.store.put_immutable("plans", &plan)?;
+        if self.session.plan_id.as_ref().is_some_and(|old| old != &plan_id) { return Err(handoff::failure(4, "approved plan changed within the same attempt")); }
+        self.session.plan_id = Some(plan_id.clone()); self.store.save_session(&self.session)?;
+        let needs_approval = baseline.is_none() && approval.as_deref() != Some(&plan.approval_digest);
+        let response = Body::Prepared { plan_id: plan_id.clone(), approval_digest: plan.approval_digest.clone(), conflicts: plan.conflicts.len() as u64, needs_approval };
+        if plan.conflicts.is_empty() && !self.source() {
+            for mapping in &self.config.profiles[&self.session.profile].paths { handoff::probe_names(&mapping.local_path, &source[&mapping.id], &target[&mapping.id])?; }
+        }
+        if !plan.conflicts.is_empty() {
+            self.session.result_code = Some(3);
+            self.store.transition(&mut self.session, State::Conflict, Some(format!("CONFLICT: {} paths preserved; plan {plan_id}", plan.conflicts.len())))?;
+            self.plan = Some(plan); return Ok(response);
+        }
+        if needs_approval {
+            self.session.result_code = Some(3);
+            self.store.transition(&mut self.session, State::NeedsApproval, Some(format!("NEEDS_APPROVAL: rerun with --approve-initial {}", plan.approval_digest)))?;
+            self.plan = Some(plan); return Ok(response);
+        }
+        if let Some(active) = self.active()? {
+            if active.binding != self.session.binding()? || matches!(active.decision, Decision::AbortRequested | Decision::Aborted) { return Err(handoff::failure(2, "attempt cannot be prepared after an abort decision")); }
+        } else {
+            let mut record = self.store.profile(&self.key)?;
+            record.active_commit = Some(ActiveCommit { binding: self.session.binding()?, decision: Decision::Prepared, receipt: None, source_ack: None });
+            self.store.save_profile(&self.key, &record)?;
+        }
+        self.session.result_code = None;
+        if self.source() { self.plan = Some(plan); }
+        else {
+            let current = self.scan.take().ok_or_else(|| invalid("Target scan required before prepare"))?;
+            let mut transaction = handoff::TargetTransaction::recover(self.config, self.config_path, &self.session, plan, current, self.modes)?;
+            transaction.prepare(self.config, self.store, &self.session, &target)?;
+            self.session.bytes = transaction.verified_bytes(); self.target = Some(transaction);
+        }
+        if self.session.state == State::Scanning { self.store.transition(&mut self.session, State::Transferring, None)?; }
+        else { self.store.save_session(&self.session)?; }
+        Ok(response)
+    }
+    fn plan(&self) -> io::Result<&handoff::Plan> { self.target.as_ref().map(|target| &target.plan).or(self.plan.as_ref()).ok_or_else(|| invalid("no approved plan")) }
+    fn read_chunk(&mut self, mapping: &str, path: &str, offset: u64, length: u32, buffer: &mut Vec<u8>) -> io::Result<()> {
+        self.check_cancel()?;
+        if !self.source() || self.request.verify_only || self.session.plan_id.is_none() { return Err(handoff::failure(2, "file read requires the prepared Source role")); }
+        handoff::validate_wire_path(path, cfg!(windows))?;
+        let scan = self.scan.as_ref().ok_or_else(|| invalid("Source index missing"))?;
+        let entry = scan.manifest.get(mapping).and_then(|entries| entries.get(path)).filter(|entry| entry.kind == handoff::EntryKind::File).ok_or_else(|| invalid("file is not in Source snapshot"))?;
+        if length as usize > protocol::MAX_CHUNK || offset.checked_add(length as u64).is_none_or(|end| end > entry.size) { return Err(invalid("read exceeds Source snapshot")); }
+        if offset == 0 {
+            let root_path = &self.config.profiles[&self.session.profile].paths.iter().find(|root| root.id == mapping).ok_or_else(|| invalid("unknown mapping"))?.local_path;
+            let root = storage::open_directory(root_path)?; let (parent, name) = handoff::native_parent(&root, &scan.native_paths[mapping][path])?;
+            let mut options = OpenOptions::new(); options.read(true);
+            self.reader = Some((mapping.into(), path.into(), storage::open_file_nofollow(&parent, &name, &options)?, 0));
+        }
+        let (active_map, active_path, file, next) = self.reader.as_mut().ok_or_else(|| invalid("file must restart at offset zero"))?;
+        if active_map != mapping || active_path != path || *next != offset || file.metadata()?.len() != entry.size { return Err(handoff::source_changed("Source read identity/offset/size changed")); }
+        buffer.resize(length as usize, 0); file.read_exact(buffer)?; *next += length as u64;
+        if *next == entry.size { self.reader = None; }
+        Ok(())
+    }
+    fn write_chunk(&mut self, mapping: &str, path: &str, offset: u64, bytes: &[u8]) -> io::Result<bool> {
+        self.check_cancel()?;
+        if self.source() || self.request.verify_only { return Err(handoff::failure(2, "writes require the prepared Target role")); }
+        let target = self.target.as_mut().ok_or_else(|| invalid("Target is not prepared"))?;
+        let already = target.has_staged(mapping, path); let complete = target.receive(mapping, path, offset, bytes)?;
+        if complete && !already { self.session.bytes = target.verified_bytes(); self.store.save_session(&self.session)?; }
+        Ok(complete)
+    }
+    fn apply(&mut self, index: usize) -> io::Result<()> {
+        self.check_cancel()?;
+        if self.source() || self.request.verify_only { return Err(handoff::failure(2, "apply requires the Target transfer role")); }
+        self.target.as_mut().ok_or_else(|| invalid("no Target transaction"))?.apply(self.store, &self.session, index)
+    }
+    pub fn verify(&mut self) -> io::Result<String> {
+        self.check_cancel()?; require_agent(self.store)?;
+        let expected = self.session.source_manifest_id.as_ref().ok_or_else(|| invalid("no agreed Source snapshot"))?.clone();
+        if !self.source() && !self.request.verify_only && self.target.is_none() {
+            let plan = self.store.immutable("plans", self.session.plan_id.as_deref().ok_or_else(|| invalid("missing Target verification plan"))?)?;
+            let scan = handoff::scan_owned(self.config, self.config_path, self.store, &self.session.profile, false, self.modes)?;
+            self.target = Some(handoff::TargetTransaction::recover(self.config, self.config_path, &self.session, plan, scan, self.modes)?);
+        }
+        if self.source() || self.request.verify_only {
+            if !self.source() { for mapping in &self.config.profiles[&self.session.profile].paths { storage::open_directory(&mapping.local_path).map_err(|error| handoff::failure(4, format!("Target root is missing/unreadable: {error}")))?; } }
+            let current = handoff::scan_owned(self.config, self.config_path, self.store, &self.session.profile, self.source(), self.modes)?;
+            if handoff::digest(&current.manifest)? != expected {
+                return Err(if self.source() { handoff::source_changed("full Source snapshot changed since agreement") } else { handoff::failure(4, "full Target snapshot changed since agreement") });
+            }
+        } else { self.target.as_ref().unwrap().verify(self.config, self.config_path, self.store, &self.session)?; }
+        if matches!(self.session.state, session::State::Transferring | session::State::Scanning) { self.store.transition(&mut self.session, session::State::Verifying, None)?; }
+        Ok(expected)
+    }
+    fn receiver_commit(&mut self) -> io::Result<session::Receipt> {
+        use session::{Decision, State};
+        if self.source() { return Err(handoff::failure(2, "receiver_commit is Target-only")); }
+        self.verify()?;
+        let binding = self.session.binding()?;
+        let receipt = self.session.receiver_receipt.clone().unwrap_or(session::Receipt { binding: binding.clone(), committed_at: session::now() });
+        if receipt.binding != binding { return Err(invalid("receipt binding mismatch")); }
+        if !self.request.verify_only {
+            let mut record = self.store.profile(&self.key)?;
+            let active = record.active_commit.as_mut().filter(|active| active.binding == binding).ok_or_else(|| invalid("missing prepared Target commit"))?;
+            if matches!(active.decision, Decision::AbortRequested | Decision::Aborted) { return Err(handoff::failure(2, "aborted attempt cannot commit")); }
+            active.receipt = Some(receipt.clone()); self.store.save_profile(&self.key, &record)?;
+        }
+        self.session.receiver_receipt = Some(receipt.clone());
+        if !matches!(self.session.state, State::Acknowledged | State::Completed) { self.store.transition(&mut self.session, State::ReceiverCommitted, None)?; }
+        else { self.store.save_session(&self.session)?; }
+        Ok(receipt)
+    }
+    fn acknowledge_source(&mut self, receipt: session::Receipt) -> io::Result<session::Ack> {
+        use session::{Decision, State};
+        require_agent(self.store)?;
+        if !self.source() || receipt.binding != self.session.binding()? { return Err(handoff::failure(2, "Source ack/receipt binding mismatch")); }
+        let active = self.active()?;
+        if active.as_ref().is_some_and(|active| matches!(active.decision, Decision::AbortRequested | Decision::Aborted)) { return Err(handoff::failure(2, "Source has durably chosen abort, not acknowledge")); }
+        let existing = active.as_ref().and_then(|active| active.source_ack.clone()).or(self.session.source_ack.clone());
+        if existing.is_none() { self.verify()?; }
+        let ack = existing.unwrap_or(session::Ack { binding: receipt.binding.clone(), acknowledged_at: session::now() });
+        if ack.binding != receipt.binding { return Err(invalid("Source ack binding differs")); }
+        if !self.request.verify_only {
+            let mut record = self.store.profile(&self.key)?;
+            let active = record.active_commit.as_mut().filter(|active| active.binding == receipt.binding).ok_or_else(|| invalid("missing prepared Source commit"))?;
+            active.receipt = Some(receipt.clone()); active.source_ack = Some(ack.clone());
+            if active.decision != Decision::Committed { active.decision = Decision::Acknowledged; }
+            self.store.save_profile(&self.key, &record)?;
+        }
+        if !self.request.verify_only {
+            let plan: handoff::Plan = self.store.immutable("plans", self.session.plan_id.as_deref().ok_or_else(|| invalid("missing acknowledged plan"))?)?;
+            self.session.bytes = plan.operations.iter().filter(|operation| handoff::needs_file_data(operation)).map(|operation| operation.new.as_ref().unwrap().size).sum();
+        }
+        self.session.receiver_receipt = Some(receipt); self.session.source_ack = Some(ack.clone());
+        if matches!(self.session.state, State::Verifying | State::ReceiverCommitted | State::Connected) { self.store.transition(&mut self.session, State::Acknowledged, None)?; }
+        else { self.store.save_session(&self.session)?; }
+        Ok(ack)
+    }
+    fn advance_committed(&mut self, receipt: session::Receipt, ack: session::Ack) -> io::Result<()> {
+        use session::{BaselinePointer, Decision};
+        let binding = self.session.binding()?;
+        if receipt.binding != binding || ack.binding != binding { return Err(handoff::failure(2, "completion binding mismatch")); }
+        require_agent(self.store)?;
+        if !self.request.verify_only {
+            let mut record = self.store.profile(&self.key)?;
+            let active = record.active_commit.as_mut().filter(|active| active.binding == binding).ok_or_else(|| invalid("missing authoritative commit"))?;
+            if matches!(active.decision, Decision::AbortRequested | Decision::Aborted) { return Err(handoff::failure(2, "abort decision excludes commit")); }
+            active.receipt = Some(receipt.clone()); active.source_ack = Some(ack.clone());
+            if active.decision == Decision::Prepared { active.decision = Decision::Acknowledged; self.store.save_profile(&self.key, &record)?; }
+            record.active_commit.as_mut().unwrap().decision = Decision::Committed;
+            record.baseline = Some(BaselinePointer { session_id: binding.session_id.clone(), manifest_id: binding.manifest_id.clone() });
+            self.store.save_profile(&self.key, &record)?;
+        }
+        self.session.receiver_receipt = Some(receipt); self.session.source_ack = Some(ack);
+        Ok(())
+    }
+    fn acknowledge_target(&mut self, receipt: session::Receipt, ack: session::Ack) -> io::Result<()> {
+        if self.source() || self.session.receiver_receipt.as_ref() != Some(&receipt) { return Err(handoff::failure(2, "Target receipt was not durably created here")); }
+        self.advance_committed(receipt, ack)?;
+        self.session.result_code = Some(0);
+        self.store.transition(&mut self.session, session::State::Completed, None)
+    }
+    fn finish_source(&mut self) -> io::Result<u8> {
+        if !self.source() { return Err(handoff::failure(2, "Source confirmation is role restricted")); }
+        let receipt = self.session.receiver_receipt.clone().ok_or_else(|| invalid("missing receiver receipt"))?;
+        let ack = self.session.source_ack.clone().ok_or_else(|| invalid("missing Source ack"))?;
+        self.advance_committed(receipt, ack)?;
+        let outcome = self.verify();
+        let code = match &outcome { Ok(_) => 0, Err(error) => handoff::error_code(error) };
+        self.session.result_code = Some(code);
+        let state = match code { 0 => session::State::Completed, 5 => session::State::Cancelled, _ => session::State::Failed };
+        self.store.transition(&mut self.session, state, outcome.err().map(|error| error.to_string()))?;
+        Ok(code)
+    }
+    fn confirm(&mut self, binding: &session::Binding, source_result: Option<u8>) -> io::Result<Body> {
+        if &self.session.binding()? != binding { return Err(handoff::failure(2, "final confirmation binding mismatch")); }
+        let code = if self.source() {
+            if source_result.is_some() { return Err(handoff::failure(2, "peer cannot assign the Source result")); }
+            self.finish_source()?
+        } else {
+            let code = source_result.filter(|code| *code <= 5).ok_or_else(|| invalid("Source completion result required"))?;
+            if self.session.source_ack.is_none() || !matches!(self.active()?.map(|active| active.decision), Some(session::Decision::Committed)) && !self.request.verify_only { return Err(invalid("Target has not committed Source ack")); }
+            if code == 0 { self.cleanup()?; }
+            else {
+                self.session.result_code = Some(code);
+                self.store.transition(&mut self.session, if code == 5 { session::State::Cancelled } else { session::State::Failed }, Some("committed transfer retained; Source final verification/cancellation failed; quarantine preserved".into()))?;
+            }
+            code
+        };
+        self.session.completion_confirmed = true; self.store.save_session(&self.session)?;
+        Ok(Body::Confirmed { binding: binding.clone(), result_code: code, error: self.session.last_error.clone() })
+    }
+    fn cleanup(&mut self) -> io::Result<()> {
+        if self.source() || self.request.verify_only { return Ok(()); }
+        if self.target.is_none() {
+            let plan_id = self.session.plan_id.as_ref().ok_or_else(|| invalid("missing cleanup plan"))?;
+            let plan = self.store.immutable("plans", plan_id)?;
+            let scan = handoff::scan_owned(self.config, self.config_path, self.store, &self.session.profile, false, self.modes)?;
+            self.target = Some(handoff::TargetTransaction::recover(self.config, self.config_path, &self.session, plan, scan, self.modes)?);
+        }
+        self.target.as_mut().unwrap().cleanup()
+    }
+    fn adopt_unprepared_target(&mut self, remote: &protocol::SessionInfo) -> io::Result<()> {
+        if self.source() || self.session.plan_id.is_some() || remote.plan_id.is_none() { return Ok(()); }
+        let source_id = remote.source_manifest_id.as_deref().ok_or_else(|| invalid("prepared Source manifest missing"))?;
+        let target_id = remote.target_manifest_id.as_deref().ok_or_else(|| invalid("prepared Target manifest missing"))?;
+        let pointer = self.store.profile(&self.key)?.baseline;
+        if pointer.as_ref().map(|pointer| &pointer.session_id) != remote.baseline_id.as_ref() { return Err(invalid("prepared Source parent differs from local Baseline")); }
+        let source = self.store.immutable("manifests", source_id)?; let target = self.store.immutable("manifests", target_id)?;
+        let baseline: Option<handoff::Manifest> = pointer.as_ref().map(|pointer| self.store.immutable("manifests", &pointer.manifest_id)).transpose()?;
+        let mut plan = handoff::plan_changes(baseline.as_ref(), &source, &target, self.config.profiles[&self.session.profile].delete_policy);
+        plan.approval_digest = handoff::approval_digest(&self.session.source, &self.session.target, self.session.profile_fingerprint.as_deref().unwrap(), &source, &target)?;
+        let id = self.store.put_immutable("plans", &plan)?;
+        if remote.plan_id.as_ref() != Some(&id) { return Err(invalid("prepared Source plan differs from independently reconstructed plan")); }
+        self.session.source_manifest_id = Some(source_id.into()); self.session.target_manifest_id = Some(target_id.into());
+        self.session.plan_id = Some(id); self.session.baseline_id = remote.baseline_id.clone(); self.store.save_session(&self.session)
+    }
+    fn abort(&mut self, binding: &session::Binding, finished: bool) -> io::Result<Body> {
+        use session::{ActiveCommit, Decision};
+        if self.session.source_manifest_id.is_none() && self.session.plan_id.is_none() && !self.source() {
+            if binding.session_id != self.session.session_id || binding.attempt != self.session.attempt || binding.source != self.session.source || binding.target != self.session.target
+                || self.session.profile_fingerprint.as_ref() != Some(&binding.profile_fingerprint) { return Err(handoff::failure(2, "unprepared abort identity differs")); }
+            let _: handoff::Manifest = self.store.immutable("manifests", &binding.manifest_id)?;
+            self.session.source_manifest_id = Some(binding.manifest_id.clone()); self.session.baseline_id = binding.parent_baseline_id.clone();
+            self.store.save_session(&self.session)?;
+        }
+        if &self.session.binding()? != binding || self.request.verify_only { return Err(handoff::failure(2, "abort_attempt binding mismatch")); }
+        let mut record = self.store.profile(&self.key)?;
+        if record.active_commit.as_ref().is_some_and(|active| active.binding != *binding && matches!(active.decision, Decision::Committed | Decision::Aborted)) { record.active_commit = None; }
+        if record.active_commit.as_ref().is_some_and(|active| active.binding != *binding || matches!(active.decision, Decision::Acknowledged | Decision::Committed)) { return Err(handoff::failure(2, "acknowledged commit cannot be rolled back")); }
+        if record.active_commit.is_none() { record.active_commit = Some(ActiveCommit { binding: binding.clone(), decision: Decision::Prepared, receipt: None, source_ack: None }); }
+        let decision = record.active_commit.as_ref().unwrap().decision;
+        if self.source() && !finished {
+            if decision == Decision::Aborted { return Ok(Body::Aborted {}); }
+            record.active_commit.as_mut().unwrap().decision = Decision::AbortRequested; self.store.save_profile(&self.key, &record)?;
+            return Ok(Body::AbortReady { binding: binding.clone() });
+        }
+        if self.source() && decision != Decision::AbortRequested && decision != Decision::Aborted { return Err(handoff::failure(2, "Target rollback cannot finalize an unrequested Source abort")); }
+        if !self.source() {
+            if finished { return Err(handoff::failure(2, "Target abort phase is invalid")); }
+            if decision != Decision::Aborted {
+                record.active_commit.as_mut().unwrap().decision = Decision::AbortRequested; self.store.save_profile(&self.key, &record)?;
+                if self.target.is_none() && self.session.plan_id.is_some() {
+                    let plan: handoff::Plan = self.store.immutable("plans", self.session.plan_id.as_deref().ok_or_else(|| invalid("missing rollback plan"))?)?;
+                    let scan = handoff::scan_owned(self.config, self.config_path, self.store, &self.session.profile, false, self.modes)?;
+                    self.target = Some(handoff::TargetTransaction::recover(self.config, self.config_path, &self.session, plan, scan, self.modes)?);
+                }
+                if let Some(target) = &mut self.target { target.rollback(self.store, &self.session)?; }
+            }
+        }
+        record.active_commit.as_mut().unwrap().decision = Decision::Aborted; self.store.save_profile(&self.key, &record)?;
+        if self.store.cancelled(&self.session.session_id)? {
+            self.session.result_code = Some(5); self.session.completion_confirmed = true;
+            self.session.cancel_generation = self.store.cancel_generation(&self.session.session_id)?;
+            self.store.transition(&mut self.session, session::State::Cancelled, Some("cancellation confirmed; prior Target attempt restored".into()))?;
+        }
+        Ok(Body::Aborted {})
+    }
+    pub fn fail(&mut self, error: &io::Error) -> io::Result<()> {
+        let code = handoff::error_code(error); self.session.result_code = Some(code); self.session.last_error = Some(error.to_string());
+        self.session.cancel_generation = self.store.cancel_generation(&self.session.session_id)?;
+        if self.session.state == session::State::Completed && !matches!(code, 4 | 5) { return self.store.save_session(&self.session); }
+        if self.session.state == session::State::Cancelled && code == 5 { return self.store.save_session(&self.session); }
+        let next = if code == 5 { session::State::CancelRequested } else if code == 3 { session::State::Conflict }
+            else if handoff::retryable(error) { self.session.next_retry_at = Some(session::now() + self.config.agent.reconnect_delay()?.as_secs()); session::State::RetryPending }
+            else { session::State::Failed };
+        self.store.transition(&mut self.session, next, Some(error.to_string()))
+    }
+    pub fn dispatch(&mut self, envelope: &Envelope, buffer: &mut Vec<u8>) -> io::Result<Body> {
+        let result = match &envelope.body {
+            Body::ScanBegin { incoming } => self.scan_begin(incoming.clone()),
+            Body::ScanPage { cursor, entries, done } => self.scan_page(*cursor, entries.clone(), *done),
+            Body::Prepare { source_manifest_id, target_manifest_id, baseline_id, approval } => self.prepare(source_manifest_id, target_manifest_id, baseline_id.clone(), approval.clone()),
+            Body::ReadChunk { mapping, path, offset, length } => self.read_chunk(mapping, path, *offset, *length, buffer).map(|_| Body::Chunk { length: *length, complete: false }),
+            Body::WriteChunk { mapping, path, offset, length } => self.write_chunk(mapping, path, *offset, buffer).map(|complete| Body::Chunk { length: *length, complete }),
+            Body::Apply { index } => self.apply(*index).map(|_| Body::Applied {}),
+            Body::Verify {} => self.verify().map(|manifest_id| Body::Verified { manifest_id }),
+            Body::ReceiverCommit {} => self.receiver_commit().map(|receipt| Body::Receipt { receipt }),
+            Body::Acknowledge { receipt, source_ack } => if self.source() {
+                if source_ack.is_some() { Err(handoff::failure(2, "Target cannot provide Source ack")) }
+                else { self.acknowledge_source(receipt.clone()).map(|source_ack| Body::Ack { source_ack }) }
+            } else { self.acknowledge_target(receipt.clone(), source_ack.clone().ok_or_else(|| invalid("Source ack required"))?).map(|_| Body::Confirmed { binding: receipt.binding.clone(), result_code: 0, error: None }) },
+            Body::Confirm { binding, source_result } => self.confirm(binding, *source_result),
+            Body::AbortAttempt { binding, finished } => self.abort(binding, *finished),
+            Body::Status {} => self.info().map(|session| Body::SessionInfo { session }),
+            Body::Cancel {} => { self.store.cancel(&self.session.session_id)?; Ok(Body::Cancelled {}) }
+            _ => Err(handoff::failure(2, "message is not an allowed request for the active session")),
+        };
+        if let Err(error) = &result { if let Err(persist) = self.fail(error) { return Err(io::Error::other(format!("{error}; recording failure also failed: {persist}"))); } }
+        result
+    }
+}
+
+fn checked(body: Body) -> io::Result<Body> {
+    match body {
+        Body::Error { code, message, retryable } => Err(io::Error::new(io::ErrorKind::Other, handoff::Failure { code, retryable, message })),
+        body => Ok(body),
+    }
+}
+fn call<S: Read + Write>(rpc: &mut Rpc<S>, body: Body) -> io::Result<Body> { checked(rpc.request(body)?) }
+fn expect_confirmed(body: Body, binding: &session::Binding) -> io::Result<(u8, Option<String>)> {
+    match checked(body)? {
+        Body::Confirmed { binding: actual, result_code, error } if &actual == binding && result_code <= 5 => Ok((result_code, error)),
+        _ => Err(invalid("unexpected final confirmation/binding")),
+    }
+}
+fn get_info<S: Read + Write>(rpc: &mut Rpc<S>) -> io::Result<protocol::SessionInfo> {
+    match call(rpc, Body::Status {})? { Body::SessionInfo { session } => Ok(session), _ => Err(invalid("expected session status")) }
+}
+fn fetch_manifest<S: Read + Write>(rpc: &mut Rpc<S>, store: &Store, header: &protocol::ManifestHeader, profile: &ProfileConfig) -> io::Result<handoff::Manifest> {
+    let expected: BTreeSet<_> = profile.paths.iter().map(|mapping| mapping.id.as_str()).collect();
+    if !handoff::is_digest(&header.manifest_id) || header.mappings.len() != expected.len() || header.mappings.iter().map(String::as_str).collect::<BTreeSet<_>>() != expected { return Err(invalid("remote scan mappings/digest differ")); }
+    let mut manifest: handoff::Manifest = header.mappings.iter().map(|mapping| (mapping.clone(), BTreeMap::new())).collect();
+    let mut cursor = 0u64;
+    loop {
+        let Body::Page { entries, next } = call(rpc, Body::ScanPage { cursor, entries: None, done: false })? else { return Err(invalid("expected manifest page")); };
+        if entries.len() > protocol::MAX_PAGE { return Err(invalid("oversized manifest page")); }
+        for item in entries {
+            if manifest.get_mut(&item.mapping).ok_or_else(|| invalid("unapproved manifest mapping"))?.insert(item.path, item.entry).is_some() { return Err(invalid("duplicate remote manifest entry")); }
+            cursor = cursor.checked_add(1).ok_or_else(|| invalid("manifest cursor overflow"))?;
+            if cursor > header.entries { return Err(invalid("remote scan exceeds declared entries")); }
+        }
+        match next { Some(next) if next == cursor && next < header.entries => {}, Some(_) => return Err(invalid("remote scan cursor is not progressing")), None => break }
+    }
+    handoff::validate_manifest(&manifest, cfg!(windows))?;
+    if cursor != header.entries || handoff::digest(&manifest)? != header.manifest_id { return Err(handoff::failure(4, "remote manifest count/digest verification failed")); }
+    store.put_immutable("manifests", &manifest)?; Ok(manifest)
+}
+fn send_manifest<S: Read + Write>(rpc: &mut Rpc<S>, manifest: &handoff::Manifest) -> io::Result<()> {
+    let header = protocol::ManifestHeader { manifest_id: handoff::digest(manifest)?, mappings: manifest.keys().cloned().collect(), entries: manifest.values().map(|entries| entries.len() as u64).sum() };
+    match call(rpc, Body::ScanBegin { incoming: Some(header.clone()) })? { Body::ScanInfo { header: actual } if actual.manifest_id == header.manifest_id => {}, _ => return Err(invalid("incoming scan was not accepted")) }
+    let mut cursor = 0;
+    loop {
+        let (entries, next) = protocol::manifest_page(manifest, cursor)?;
+        if !matches!(call(rpc, Body::ScanPage { cursor, entries: Some(entries), done: next.is_none() })?, Body::Applied {}) { return Err(invalid("manifest page was not acknowledged")); }
+        if let Some(next) = next { cursor = next; } else { return Ok(()); }
+    }
+}
+fn same_baseline(left: &Option<session::BaselinePointer>, right: &Option<session::BaselinePointer>) -> bool {
+    left.as_ref().map(|pointer| (&pointer.session_id, &pointer.manifest_id)) == right.as_ref().map(|pointer| (&pointer.session_id, &pointer.manifest_id))
+}
+fn cancel_pair<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>) -> io::Result<()> {
+    if engine.session.state != session::State::ShutdownRequested { engine.store.cancel(&engine.session.session_id)?; }
+    match call(rpc, Body::Cancel {})? { Body::Cancelled {} => Ok(()), _ => Err(invalid("peer did not confirm cancellation request")) }
+}
+fn abort_pair<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>) -> io::Result<()> {
+    let binding = engine.session.binding()?;
+    if engine.source() {
+        engine.abort(&binding, false)?;
+        if !matches!(call(rpc, Body::AbortAttempt { binding: binding.clone(), finished: false })?, Body::Aborted {}) { return Err(invalid("Target rollback was not confirmed")); }
+        engine.abort(&binding, true)?;
+    } else {
+        match call(rpc, Body::AbortAttempt { binding: binding.clone(), finished: false })? {
+            Body::AbortReady { binding: actual } if actual == binding => {}, Body::Aborted {} => {}, _ => return Err(invalid("Source abort decision was not acknowledged")),
+        }
+        engine.abort(&binding, false)?;
+        if !matches!(call(rpc, Body::AbortAttempt { binding, finished: true })?, Body::Aborted {}) { return Err(invalid("Source did not finalize abort decision")); }
+    }
+    Ok(())
+}
+fn finish_pair<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>, remote: &protocol::SessionInfo) -> io::Result<u8> {
+    let receipt = if engine.source() {
+        match remote.receipt.clone().or(engine.session.receiver_receipt.clone()) {
+            Some(receipt) => receipt,
+            None => match call(rpc, Body::ReceiverCommit {})? { Body::Receipt { receipt } => receipt, _ => return Err(invalid("Target receipt missing")) },
+        }
+    } else { match engine.session.receiver_receipt.clone() { Some(receipt) => receipt, None => engine.receiver_commit()? } };
+    if receipt.binding != engine.session.binding()? { return Err(invalid("receiver receipt belongs to another snapshot/attempt")); }
+    let binding = receipt.binding.clone();
+    if engine.source() {
+        let ack = engine.acknowledge_source(receipt.clone())?;
+        expect_confirmed(call(rpc, Body::Acknowledge { receipt, source_ack: Some(ack) })?, &binding)?;
+        let mut code = engine.finish_source()?;
+        if code == 0 {
+            if let Err(error) = call(rpc, Body::Verify {}) {
+                code = handoff::error_code(&error); engine.session.result_code = Some(code);
+                engine.store.transition(&mut engine.session, if code == 5 { session::State::Cancelled } else { session::State::Failed }, Some(error.to_string()))?;
+            }
+        }
+        let (remote_code, _) = expect_confirmed(call(rpc, Body::Confirm { binding: binding.clone(), source_result: Some(code) })?, &binding)?;
+        if remote_code != code { return Err(invalid("peer final result differs")); }
+        engine.session.completion_confirmed = true; engine.store.save_session(&engine.session)?;
+        if code == 0 {
+            if let Err(error) = engine.verify() {
+                code = handoff::error_code(&error); engine.session.result_code = Some(code);
+                engine.store.transition(&mut engine.session, if code == 5 { session::State::Cancelled } else { session::State::Failed }, Some(error.to_string()))?;
+            }
+        }
+        Ok(code)
+    } else {
+        let ack = match call(rpc, Body::Acknowledge { receipt: receipt.clone(), source_ack: None })? { Body::Ack { source_ack } => source_ack, _ => return Err(invalid("Source acknowledgement missing")) };
+        engine.acknowledge_target(receipt, ack)?;
+        let (code, error) = expect_confirmed(call(rpc, Body::Confirm { binding: binding.clone(), source_result: None })?, &binding)?;
+        if code == 0 { engine.verify()?; engine.cleanup()?; }
+        else { engine.session.result_code = Some(code); engine.store.transition(&mut engine.session, if code == 5 { session::State::Cancelled } else { session::State::Failed }, error)?; }
+        engine.session.completion_confirmed = true; engine.store.save_session(&engine.session)?;
+        Ok(code)
+    }
+}
+fn transfer_attempt<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>, remote: protocol::SessionInfo) -> io::Result<u8> {
+    use session::Decision;
+    if engine.session.source_ack.is_some() || remote.source_ack.is_some() || engine.session.receiver_receipt.is_some() || remote.receipt.is_some() {
+        return finish_pair(engine, rpc, &remote);
+    }
+    if matches!(engine.active()?.map(|active| active.decision), Some(Decision::AbortRequested | Decision::Aborted)) || matches!(remote.decision, Some(Decision::AbortRequested | Decision::Aborted)) {
+        return Err(handoff::source_changed("previous aborted attempt requires a fresh Source snapshot"));
+    }
+    if engine.store.cancelled(&engine.session.session_id)? || remote.state == session::State::CancelRequested {
+        cancel_pair(engine, rpc)?;
+        if engine.session.plan_id.is_some() { abort_pair(engine, rpc)?; }
+        engine.session.result_code = Some(5); engine.session.completion_confirmed = true;
+        engine.store.transition(&mut engine.session, session::State::Cancelled, Some("cancelled before transfer".into()))?;
+        return Ok(5);
+    }
+    if !same_baseline(&engine.info()?.baseline, &remote.baseline) { return Err(handoff::failure(2, "Baseline pointers disagree; pending completion must be recovered first")); }
+    let Body::ScanInfo { header: local_header } = engine.scan_begin(None)? else { return Err(invalid("local scan failed")); };
+    let Body::ScanInfo { header: remote_header } = call(rpc, Body::ScanBegin { incoming: None })? else { return Err(invalid("peer scan failed")); };
+    let remote_manifest = fetch_manifest(rpc, engine.store, &remote_header, &engine.config.profiles[&engine.session.profile])?;
+    let source_id = if engine.source() { local_header.manifest_id.clone() } else { remote_header.manifest_id.clone() };
+    engine.adopt_unprepared_target(&remote)?;
+    let original_source = engine.session.source_manifest_id.as_ref().or(remote.source_manifest_id.as_ref());
+    if original_source.is_some_and(|old| old != &source_id) && engine.session.plan_id.is_some() {
+        return Err(handoff::source_changed("Source snapshot changed across reconnect; prior Target attempt safely restored"));
+    }
+    let current_target_id = if engine.source() { &remote_header.manifest_id } else { &local_header.manifest_id };
+    let target_id = engine.session.target_manifest_id.as_ref().or(remote.target_manifest_id.as_ref()).unwrap_or(current_target_id).clone();
+    let source: handoff::Manifest = engine.store.immutable("manifests", &source_id)?;
+    let target: handoff::Manifest = engine.store.immutable("manifests", &target_id)?;
+    let _ = remote_manifest;
+    send_manifest(rpc, &source)?; send_manifest(rpc, &target)?;
+    let baseline_id = engine.info()?.baseline.as_ref().map(|baseline| baseline.session_id.clone());
+    let remote_prepare = Body::Prepare { source_manifest_id: source_id.clone(), target_manifest_id: target_id.clone(), baseline_id: baseline_id.clone(), approval: engine.request.approve_initial.clone() };
+    let (local_prepared, remote_prepared) = if engine.source() {
+        let local = engine.prepare(&source_id, &target_id, baseline_id, engine.request.approve_initial.clone())?;
+        (local, call(rpc, remote_prepare)?)
+    } else {
+        let remote = call(rpc, remote_prepare)?;
+        (engine.prepare(&source_id, &target_id, baseline_id, engine.request.approve_initial.clone())?, remote)
+    };
+    let Body::Prepared { plan_id, approval_digest, conflicts, needs_approval } = local_prepared else { return Err(invalid("local prepare response invalid")); };
+    let Body::Prepared { plan_id: other_plan, approval_digest: other_digest, conflicts: other_conflicts, needs_approval: other_approval } = remote_prepared else { return Err(invalid("remote prepare response invalid")); };
+    if plan_id != other_plan || approval_digest != other_digest || conflicts != other_conflicts || needs_approval != other_approval { return Err(handoff::failure(2, "peers computed different plans or initial approvals")); }
+    if conflicts != 0 { return Ok(3); }
+    if needs_approval { return Ok(3); }
+    if !engine.request.verify_only {
+        let operations = engine.plan()?.operations.len(); let mut buffer = Vec::with_capacity(protocol::MAX_CHUNK); let mut verified_bytes = 0u64;
+        for index in 0..operations {
+            let operation = engine.plan()?.operations[index].clone();
+            if !handoff::needs_file_data(&operation) { continue; }
+            engine.check_cancel()?;
+            let expected = operation.new.as_ref().unwrap();
+            if engine.source() {
+                let status = checked(rpc.upload(&operation.mapping, &operation.path, 0, &[])?)?;
+                let Body::Chunk { complete, .. } = status else { return Err(invalid("Target staging probe failed")); };
+                if !complete {
+                    let mut offset = 0;
+                    while offset < expected.size {
+                        let length = (expected.size - offset).min(protocol::MAX_CHUNK as u64) as u32;
+                        engine.read_chunk(&operation.mapping, &operation.path, offset, length, &mut buffer)?;
+                        let Body::Chunk { complete, .. } = checked(rpc.upload(&operation.mapping, &operation.path, offset, &buffer)?)? else { return Err(invalid("write_chunk was not acknowledged")); };
+                        offset += length as u64;
+                        if complete != (offset == expected.size) { return Err(invalid("Target file completion length mismatch")); }
+                    }
+                }
+                verified_bytes += expected.size; engine.session.bytes = verified_bytes; engine.store.save_session(&engine.session)?;
+            } else {
+                let complete = engine.write_chunk(&operation.mapping, &operation.path, 0, &[])?;
+                if !complete {
+                    let mut offset = 0;
+                    while offset < expected.size {
+                        engine.check_cancel()?; let length = (expected.size - offset).min(protocol::MAX_CHUNK as u64) as u32;
+                        let Body::Chunk { .. } = checked(rpc.download(&operation.mapping, &operation.path, offset, length, &mut buffer)?)? else { return Err(invalid("read_chunk response invalid")); };
+                        let complete = engine.write_chunk(&operation.mapping, &operation.path, offset, &buffer)?;
+                        offset += length as u64;
+                        if complete != (offset == expected.size) { return Err(invalid("local staged completion length mismatch")); }
+                    }
+                }
+            }
+        }
+        for index in 0..operations {
+            engine.check_cancel()?;
+            if engine.source() { if !matches!(call(rpc, Body::Apply { index })?, Body::Applied {}) { return Err(invalid("Target operation not applied")); } }
+            else { engine.apply(index)?; }
+        }
+    }
+    if engine.source() { engine.verify()?; if !matches!(call(rpc, Body::Verify {})?, Body::Verified { manifest_id } if manifest_id == source_id) { return Err(invalid("Target final manifest mismatch")); } }
+    else { if !matches!(call(rpc, Body::Verify {})?, Body::Verified { manifest_id } if manifest_id == source_id) { return Err(invalid("Source final manifest mismatch")); } engine.verify()?; }
+    let remote = get_info(rpc)?;
+    finish_pair(engine, rpc, &remote)
+}
+
+pub fn execute<S: Read + Write>(config: &HandoffConfig, config_path: &Path, store: &Store, peer: &str, request: &session::Request, rpc: &mut Rpc<S>, negotiated: &Negotiated) -> io::Result<u8> {
+    let mut attempt = store.session(&request.session_id)?.map_or(1, |session| session.attempt);
+    loop {
+        rpc.bind(&request.session_id, attempt)?;
+        let mut engine = Engine::open(config, config_path, store, peer, request.clone(), attempt, negotiated)?;
+        let opened = call(rpc, Body::OpenSession { request: request.clone() });
+        let remote = match opened { Ok(Body::SessionInfo { session }) => session, Ok(_) => return Err(invalid("peer did not open the bound session")), Err(error) => { engine.fail(&error)?; return Err(error); } };
+        if remote.session_id != request.session_id || remote.attempt != attempt || remote.fingerprint != engine.session.profile_fingerprint { return Err(invalid("opened session identity/attempt/fingerprint mismatch")); }
+        match transfer_attempt(&mut engine, rpc, remote) {
+            Ok(code) => return Ok(code),
+            Err(mut error) => {
+                let committed = engine.session.source_ack.is_some() || engine.active()?.is_some_and(|active| matches!(active.decision, session::Decision::Acknowledged | session::Decision::Committed));
+                if !committed && handoff::error_code(&error) == 4 && !handoff::retryable(&error) {
+                    let verification = if engine.source() { engine.verify().map(|_| ()) } else { call(rpc, Body::Verify {}).map(|_| ()) };
+                    if let Err(snapshot) = verification {
+                        if handoff::error_code(&snapshot) == 5 || handoff::error_code(&snapshot) == 4 && handoff::retryable(&snapshot) { error = snapshot; }
+                    }
+                }
+                let code = handoff::error_code(&error);
+                if !committed && engine.session.plan_id.is_some() && engine.active()?.is_some() && matches!(code, 3 | 4 | 5) {
+                    if code == 5 { cancel_pair(&mut engine, rpc)?; }
+                    if let Err(rollback) = abort_pair(&mut engine, rpc) { engine.fail(&rollback)?; return Err(rollback); }
+                    if code == 4 && handoff::retryable(&error) {
+                        drop(engine); attempt = attempt.checked_add(1).ok_or_else(|| invalid("attempt exhausted"))?;
+                        continue;
+                    }
+                    engine.session.completion_confirmed = true;
+                }
+                engine.fail(&error)?;
+                if code == 5 && !committed { engine.store.transition(&mut engine.session, session::State::Cancelled, Some("cancellation confirmed; Target originals restored".into()))?; }
+                return Err(error);
+            }
+        }
+    }
+}
+
+pub fn serve_stream<S: Read + Write>(stream: &mut S, config: &HandoffConfig, config_path: &Path, peer: &str, store: &Store) -> io::Result<()> {
+    let mut engine: Option<Engine<'_>> = None;
+    serve(stream, config, config_path, peer, store, |envelope, negotiated, buffer| {
+        match &envelope.body {
+            Body::Poll {} => {
+                let mut next = None;
+                for id in store.ids("requests")? {
+                    let request = store.request(&id)?.ok_or_else(|| invalid("request disappeared"))?;
+                    if request.requester != config.device.name || !config.profiles.get(&request.profile).is_some_and(|profile| profile.peer == peer) || !pending(store, &request)? { continue; }
+                    let priority = store.session(&id)?.map_or(1, |saved| u8::from(matches!(saved.state, session::State::Created | session::State::WaitingForPeer)));
+                    let key = (priority, request.created_at, id);
+                    if next.as_ref().is_none_or(|(old, _)| key < *old) { next = Some((key, request)); }
+                }
+                Ok(Body::Pending { requests: next.into_iter().map(|(_, request)| request).collect() })
+            }
+            Body::OpenSession { request } => {
+                engine = None;
+                engine = Some(Engine::open(config, config_path, &store, peer, request.clone(), envelope.attempt, negotiated)?);
+                Ok(Body::SessionInfo { session: engine.as_ref().unwrap().info()? })
+            }
+            _ => engine.as_mut().ok_or_else(|| invalid("open_session required"))?.dispatch(envelope, buffer),
+        }
+    })
+}
+pub fn serve_stdio(config: &HandoffConfig, config_path: &Path, peer: &str) -> io::Result<()> {
+    let store = Store::open(&config.agent.state_dir)?;
+    serve_stream(&mut StdioStream, config, config_path, peer, &store)
+}
+fn pending(store: &Store, request: &session::Request) -> io::Result<bool> {
+    let Some(session) = store.session(&request.session_id)? else { return Ok(true); };
+    if store.cancel_generation(&session.session_id)?.is_some_and(|generation| Some(generation) != session.cancel_generation) && session.state != session::State::ShutdownRequested { return Ok(true); }
+    if session.state == session::State::Completed && !session.completion_confirmed { return Ok(true); }
+    if session.source_ack.is_some() && !session.completion_confirmed { return Ok(true); }
+    if !session.completion_confirmed {
+        if let Some(fingerprint) = &session.profile_fingerprint {
+            let record = store.profile(&handoff::baseline_key(&session.source, &session.target, fingerprint)?)?;
+            if record.active_commit.is_some_and(|active| active.binding.session_id == session.session_id && active.binding.attempt == session.attempt && (active.receipt.is_some() || active.source_ack.is_some() || active.decision == session::Decision::AbortRequested)) { return Ok(true); }
+        }
+    }
+    Ok(!session.state.terminal())
+}
+pub fn run(config: &HandoffConfig, config_path: &Path) -> io::Result<()> {
+    let store = Store::open(&config.agent.state_dir)?; let _agent = store.lock("agent")?;
+    let interval = config.agent.reconnect_delay()?;
+    let mut blocked = BTreeMap::<String, String>::new();
+    while !STOP.load(std::sync::atomic::Ordering::SeqCst) {
+        for (peer, endpoint) in &config.peers {
+            if !endpoint.connect { continue; }
+            let mut requests = Vec::new();
+            for id in store.ids("requests")? {
+                let request = store.request(&id)?.ok_or_else(|| invalid("request disappeared"))?;
+                if config.profiles.get(&request.profile).is_some_and(|profile| &profile.peer == peer) && pending(&store, &request)? {
+                    let priority = store.session(&id)?.map_or(1, |saved| u8::from(matches!(saved.state, session::State::Created | session::State::WaitingForPeer)));
+                    requests.push((priority, request.created_at, request));
+                }
+            }
+            requests.sort_by_key(|(priority, created, _)| (*priority, *created));
+            let mut requests: Vec<_> = requests.into_iter().map(|(_, _, request)| request).collect();
+            let result = (|| -> io::Result<()> {
+                if let Some(message) = blocked.get(peer) { return Err(handoff::failure(2, message.clone())); }
+                let mut rpc = connect_peer(config, peer).map_err(|error| {
+                    if error.kind == ssh::ConnectErrorKind::Unavailable { io::Error::new(io::ErrorKind::NotConnected, error) }
+                    else { handoff::failure(2, error.to_string()) }
+                })?;
+                let negotiated = match call(&mut rpc, Body::Hello { hello: hello(config, peer)? })? {
+                    Body::Hello { hello } => validate_hello(config, config_path, peer, hello)?,
+                    _ => return Err(invalid("peer did not return Hello")),
+                };
+                store.peer(peer, None)?;
+                if requests.is_empty() {
+                    match call(&mut rpc, Body::Poll {})? { Body::Pending { requests: pending } => requests = pending, _ => return Err(invalid("peer Poll response invalid")) }
+                }
+                if let Some(request) = requests.first() {
+                    if let Err(error) = execute(config, config_path, &store, peer, request, &mut rpc, &negotiated) {
+                        eprintln!("{}: {error}", request.session_id);
+                        let mut local_request = request.clone(); local_request.peer = peer.clone(); store.submit(&local_request)?;
+                        let mut saved = match store.session(&request.session_id)? { Some(saved) => saved, None => session::Session::new(&local_request)? };
+                        if matches!(saved.state, session::State::Created | session::State::WaitingForPeer) {
+                            saved.result_code = Some(handoff::error_code(&error)); saved.next_retry_at = handoff::retryable(&error).then(|| session::now() + interval.as_secs());
+                            store.save_session(&saved)?; store.transition(&mut saved, if handoff::retryable(&error) { session::State::RetryPending } else { session::State::Failed }, Some(error.to_string()))?;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                store.peer(peer, Some(error.to_string()))?;
+                if handoff::error_code(&error) == 2 { blocked.insert(peer.clone(), error.to_string()); }
+                for request in requests {
+                    let mut saved = match store.session(&request.session_id)? { Some(saved) => saved, None => session::Session::new(&request)? };
+                    if !matches!(saved.state, session::State::Created | session::State::WaitingForPeer | session::State::RetryPending) { continue; }
+                    saved.result_code = Some(handoff::error_code(&error)); store.save_session(&saved)?;
+                    let state = if request.wait && handoff::retryable(&error) { session::State::WaitingForPeer } else { session::State::Failed };
+                    store.transition(&mut saved, state, Some(error.to_string()))?;
+                }
+            }
+        }
+        let deadline = Instant::now() + interval;
+        while Instant::now() < deadline && !STOP.load(std::sync::atomic::Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(50)); }
+    }
+    Ok(())
+}
+
+pub fn submit(config: &HandoffConfig, config_path: &Path, profile_name: &str, selected_peer: Option<&str>, pull: bool, verify_only: bool, approval: Option<String>, json: bool) -> io::Result<u8> {
+    let profile = config.profiles.get(profile_name).ok_or_else(|| handoff::failure(2, "unknown profile"))?;
+    if selected_peer.is_some_and(|peer| peer != profile.peer) || approval.as_deref().is_some_and(|id| !handoff::is_digest(id)) { return Err(handoff::failure(2, "peer override or initial approval digest is invalid")); }
+    let store = Store::open(&config.agent.state_dir)?;
+    let local = &config.device.name; let peer = &profile.peer;
+    let request = session::Request { schema_version: 1, session_id: store.new_id(local)?, requester: local.clone(), connector: if config.peers[peer].connect { local.clone() } else { peer.clone() },
+        source: if pull { peer.clone() } else { local.clone() }, target: if pull { local.clone() } else { peer.clone() }, peer: peer.clone(), profile: profile_name.into(), created_at: session::now(),
+        shutdown_requested: false, approve_initial: approval, wait: false, verify_only };
+    store.submit(&request)?;
+    if require_agent(&store).is_err() {
+        let mut result = session::Session::new(&request)?; result.last_error = Some(format!("AgentUnavailable: run agent run --config {}; request is durable but not completed", config_path.display()));
+        print_result(&result, json)?; return Ok(1);
+    }
+    loop {
+        if STOP.load(std::sync::atomic::Ordering::SeqCst) {
+            match store.cancel(&request.session_id) { Ok(session) => print_result(&session, json)?, Err(error) => eprintln!("Cancel not confirmed: {error}") }
+            return Ok(130);
+        }
+        if let Some(session) = store.session(&request.session_id)? {
+            if (session.state.terminal() && (session.state != session::State::Completed || session.completion_confirmed)) || session.state == session::State::RetryPending {
+                print_result(&session, json)?; return Ok(session.exit_code());
+            }
+        }
+        if let Err(error) = require_agent(&store) {
+            eprintln!("{}: {error}; request remains durable, not completed", request.session_id); return Ok(1);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+fn print_result(session: &session::Session, json: bool) -> io::Result<()> {
+    if json { println!("{}", serde_json::to_string(&session.result()).map_err(io::Error::other)?); }
+    else { println!("{} {} {}→{} bytes={} changed={} deleted={} conflicts={} error={:?} shutdown={:?}", session.session_id, session.state.label(), session.source, session.target, session.bytes, session.changed, session.deleted, session.conflicts, session.last_error, session.shutdown_outcome); }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -308,5 +1126,84 @@ remote_path = "./{peer}"
     fn server_without_a_live_local_agent_refuses_before_reading_frames() {
         let fixture = Fixture::new(); let (config, path) = fixture.config("b", "a", false); let store = Store::open(&config.agent.state_dir).unwrap();
         assert_eq!(serve(&mut io::Cursor::new(Vec::new()), &config, &path, "a", &store, |_, _, _| unreachable!()).unwrap_err().kind(), io::ErrorKind::NotConnected);
+    }
+
+    fn request(store: &Store, pull: bool, approval: Option<String>) -> session::Request {
+        session::Request { schema_version: 1, session_id: store.new_id("a").unwrap(), requester: "a".into(), connector: "a".into(),
+            source: if pull { "b" } else { "a" }.into(), target: if pull { "a" } else { "b" }.into(), peer: "b".into(), profile: "dev".into(),
+            created_at: session::now(), shutdown_requested: false, approve_initial: approval, wait: false, verify_only: false }
+    }
+    fn transfer(fixture: &Fixture, request: &session::Request) -> io::Result<u8> {
+        let (a, ap) = fixture.config("a", "b", true); let (b, bp) = fixture.config("b", "a", false);
+        let sa = Store::open(&a.agent.state_dir).unwrap(); let sb = Store::open(&b.agent.state_dir).unwrap();
+        let _aa = sa.lock("agent").unwrap(); let _ab = sb.lock("agent").unwrap(); sa.submit(request).unwrap();
+        let (client, mut server) = pair();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| serve_stream(&mut server, &b, &bp, "a", &sb));
+            let mut rpc = Rpc::new(client);
+            let Body::Hello { hello: peer } = rpc.request(Body::Hello { hello: hello(&a, "b").unwrap() }).unwrap() else { panic!("Hello missing") };
+            let negotiated = validate_hello(&a, &ap, "b", peer).unwrap();
+            let result = execute(&a, &ap, &sa, "b", request, &mut rpc, &negotiated);
+            drop(rpc); assert!(worker.join().unwrap().is_err()); result
+        })
+    }
+    #[test]
+    fn verified_push_then_pull_preserves_unchanged_files_and_advances_shared_baseline() {
+        let fixture = Fixture::new(); fs::create_dir(fixture.0.join("a")).unwrap();
+        fs::create_dir(fixture.0.join("a/empty")).unwrap(); fs::write(fixture.0.join("a/file"), b"first").unwrap();
+        let (a, _) = fixture.config("a", "b", true); let sa = Store::open(&a.agent.state_dir).unwrap();
+        let first = request(&sa, false, None); assert_eq!(transfer(&fixture, &first).unwrap(), 3);
+        assert!(!fixture.0.join("b").exists());
+        let saved = sa.session(&first.session_id).unwrap().unwrap();
+        let plan: handoff::Plan = sa.immutable("plans", saved.plan_id.as_deref().unwrap()).unwrap();
+        let approved = request(&sa, false, Some(plan.approval_digest)); assert_eq!(transfer(&fixture, &approved).unwrap(), 0);
+        assert_eq!(fs::read(fixture.0.join("b/file")).unwrap(), b"first"); assert!(fixture.0.join("b/empty").is_dir());
+        assert!(crate::sync_queue::is_internal_path(&fixture.0.join("b/.filedrust-handoff")));
+        let old = fs::metadata(fixture.0.join("b/file")).unwrap();
+        let noop = request(&sa, false, None); assert_eq!(transfer(&fixture, &noop).unwrap(), 0);
+        assert_eq!(old.modified().unwrap(), fs::metadata(fixture.0.join("b/file")).unwrap().modified().unwrap());
+        #[cfg(unix)] { use std::os::unix::fs::MetadataExt; assert_eq!(old.ino(), fs::metadata(fixture.0.join("b/file")).unwrap().ino()); }
+        fs::write(fixture.0.join("b/file"), b"reverse").unwrap(); fs::remove_dir(fixture.0.join("b/empty")).unwrap();
+        let reverse = request(&sa, true, None); assert_eq!(transfer(&fixture, &reverse).unwrap(), 0);
+        assert_eq!(fs::read(fixture.0.join("a/file")).unwrap(), b"reverse"); assert!(!fixture.0.join("a/empty").exists());
+        let (b, _) = fixture.config("b", "a", false); let sb = Store::open(&b.agent.state_dir).unwrap();
+        let result = sa.session(&reverse.session_id).unwrap().unwrap();
+        let key = handoff::baseline_key("a", "b", result.profile_fingerprint.as_deref().unwrap()).unwrap();
+        assert_eq!(sa.profile(&key).unwrap().baseline.unwrap().session_id, reverse.session_id);
+        assert_eq!(serde_json::to_value(sa.profile(&key).unwrap()).unwrap(), serde_json::to_value(sb.profile(&key).unwrap()).unwrap());
+        assert!(result.completion_confirmed); assert_eq!(result.bytes, 7);
+        fs::write(fixture.0.join("a/file"), b"own-a").unwrap(); fs::write(fixture.0.join("b/file"), b"own-b").unwrap();
+        let conflict = request(&sa, false, None); assert_eq!(transfer(&fixture, &conflict).unwrap(), 3);
+        assert_eq!(fs::read(fixture.0.join("a/file")).unwrap(), b"own-a"); assert_eq!(fs::read(fixture.0.join("b/file")).unwrap(), b"own-b");
+        assert_eq!(sa.profile(&key).unwrap().baseline.unwrap().session_id, reverse.session_id);
+    }
+    #[test]
+    fn corrupted_stage_never_replaces_target_and_abort_restores_verified_original() {
+        for corrupt in [true, false] {
+            let fixture = Fixture::new(); fs::create_dir(fixture.0.join("a")).unwrap(); fs::create_dir(fixture.0.join("b")).unwrap();
+            fs::write(fixture.0.join("a/file"), b"new").unwrap(); fs::write(fixture.0.join("b/file"), b"old").unwrap();
+            let (a, _) = fixture.config("a", "b", true); let (b, bp) = fixture.config("b", "a", false);
+            let store = Store::open(&b.agent.state_dir).unwrap(); let _agent = store.lock("agent").unwrap();
+            let mut request = request(&store, false, None); request.requester = "a".into();
+            let negotiated = validate_hello(&b, &bp, "a", hello(&a, "b").unwrap()).unwrap();
+            let mut engine = Engine::open(&b, &bp, &store, "a", request, 1, &negotiated).unwrap();
+            engine.scan_begin(None).unwrap();
+            let source = handoff::scan_profile(&a.profiles["dev"], true, negotiated.unix_mode).unwrap().manifest;
+            let target = handoff::scan_profile(&b.profiles["dev"], false, negotiated.unix_mode).unwrap().manifest;
+            let source_id = store.put_immutable("manifests", &source).unwrap(); let target_id = store.put_immutable("manifests", &target).unwrap();
+            let approval = handoff::approval_digest("a", "b", engine.session.profile_fingerprint.as_deref().unwrap(), &source, &target).unwrap();
+            engine.prepare(&source_id, &target_id, None, Some(approval)).unwrap();
+            if corrupt {
+                assert_eq!(handoff::error_code(&engine.write_chunk("work", "file", 0, b"bad").unwrap_err()), 4);
+                assert!(store.profile(&engine.key).unwrap().baseline.is_none());
+            } else {
+                assert!(engine.write_chunk("work", "file", 0, b"new").unwrap()); engine.apply(0).unwrap();
+                assert_eq!(fs::read(fixture.0.join("b/file")).unwrap(), b"new");
+                let binding = engine.session.binding().unwrap(); engine.abort(&binding, false).unwrap();
+                assert_eq!(store.profile(&engine.key).unwrap().active_commit.unwrap().decision, session::Decision::Aborted);
+            }
+            assert_eq!(fs::read(fixture.0.join("b/file")).unwrap(), b"old");
+            assert_ne!(store.session(&engine.session.session_id).unwrap().unwrap().state, session::State::Completed);
+        }
     }
 }
