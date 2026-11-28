@@ -148,6 +148,7 @@ pub struct Session {
     pub shutdown_outcome: Option<String>,
     #[serde(default)]
     pub completion_confirmed: bool,
+    pub completion_epoch: Option<String>,
     pub cancel_generation: Option<u64>,
     pub history: Vec<Transition>,
 }
@@ -161,7 +162,7 @@ impl Session {
             state: State::Created, baseline_id: None, source_manifest_id: None, target_manifest_id: None, plan_id: None,
             next_retry_at: None, last_error: None, result_code: None, bytes: 0, changed: 0, deleted: 0, conflicts: 0,
             shutdown_requested: request.shutdown_requested, receiver_receipt: None, source_ack: None, shutdown_outcome: None, history: Vec::new(),
-            completion_confirmed: false, cancel_generation: None,
+            completion_confirmed: false, completion_epoch: None, cancel_generation: None,
         })
     }
     pub fn exit_code(&self) -> u8 {
@@ -185,7 +186,7 @@ impl Session {
         if self.schema_version != VERSION || !is_digest(&self.session_id) || self.attempt == 0 || self.source == self.target
             || [&self.requester, &self.connector, &self.source, &self.target, &self.peer, &self.profile].into_iter().any(|id| !valid_id(id))
             || ![&self.source, &self.target].contains(&&self.requester) || ![&self.source, &self.target].contains(&&self.connector)
-            || [&self.profile_fingerprint, &self.baseline_id, &self.source_manifest_id, &self.target_manifest_id, &self.plan_id].into_iter().flatten().any(|id| !is_digest(id)) {
+            || [&self.profile_fingerprint, &self.baseline_id, &self.source_manifest_id, &self.target_manifest_id, &self.plan_id, &self.completion_epoch].into_iter().flatten().any(|id| !is_digest(id)) {
             return Err(invalid("invalid session identity or schema version"));
         }
         for binding in self.receiver_receipt.iter().map(|receipt| &receipt.binding).chain(self.source_ack.iter().map(|ack| &ack.binding)) {
@@ -359,6 +360,7 @@ impl Store {
                 != (&session.requester, &session.connector, &session.source, &session.target, &session.peer, &session.profile, session.created_at, session.shutdown_requested)
                 || session.attempt < old.attempt || session.attempt > old.attempt + 1
                 || (old.completion_confirmed && !session.completion_confirmed && session.attempt == old.attempt)
+                || (old.completion_epoch.is_some() && old.completion_epoch != session.completion_epoch && session.attempt == old.attempt)
                 || (session.attempt != old.attempt && session.state != State::Scanning) {
                 return Err(invalid("impossible session role, attempt or state transition"));
             }

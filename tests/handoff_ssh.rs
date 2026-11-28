@@ -55,3 +55,28 @@ fn offline_reservation_survives_source_restart_and_target_return() {
         assert_eq!(fs::read(lab.root.join("b/file")).unwrap(), b"after"); assert!(!lab.root.join("b/tracked").exists()); assert!(lab.root.join("b/empty").is_dir());
     }
 }
+
+#[test]
+#[ignore = "requires system sshd; Source shutdown is explicitly disabled in this fixture"]
+fn source_shutdown_denial_preserves_successful_transfer_with_either_connector() {
+    for connector in ["a", "b"] {
+        let lab = Lab::new(connector); fs::create_dir(lab.root.join("a")).unwrap(); fs::write(lab.root.join("a/file"), b"before").unwrap();
+        let _a = lab.agent("a"); let _b = lab.agent("b");
+        let (_, initial) = lab.cli("a", &["push", "dev"]); let digest = initial["error"].as_str().unwrap().split_whitespace().last().unwrap().to_owned();
+        assert_eq!(lab.cli("a", &["push", "dev", "--approve-initial", &digest]).0, 0, "{}", lab.logs());
+        for requester in ["a", "b"] {
+            fs::write(lab.root.join("a/file"), requester.as_bytes()).unwrap();
+            let args = if requester == "a" { ["handoff", "dev", "--shutdown-source"] } else { ["pull", "dev", "--shutdown-source"] };
+            let (code, result) = lab.cli(requester, &args);
+            assert_eq!(code, 6, "{result}; {}", lab.logs()); assert_eq!(result["source"], "a");
+            assert!(result["shutdown"].as_str().unwrap().contains("denied"), "{result}");
+            assert_eq!(fs::read(lab.root.join("b/file")).unwrap(), requester.as_bytes());
+            let id = result["session_id"].as_str().unwrap();
+            for device in ["a", "b"] {
+                let saved = lab.wait_result(device, id, 6);
+                assert!(saved["receiver_receipt"].is_object()); assert!(saved["source_ack"].is_object());
+                assert_eq!(saved["result_code"], 6); assert!(saved["history"].as_array().unwrap().iter().any(|entry| entry["state"] == "COMPLETED"));
+            }
+        }
+    }
+}

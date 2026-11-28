@@ -230,6 +230,32 @@ fn require_agent(store: &Store) -> io::Result<()> {
         Err(error) => Err(error),
     }
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentLease { schema_version: u32, device: String, epoch: String }
+fn start_agent(store: &Store, device: &str) -> io::Result<(session::Lock, String)> {
+    let _generation = store.lock(&handoff::digest(&"agent-generation")?)?;
+    let agent = store.lock("agent")?; let epoch = store.new_id(device)?;
+    let temporary = store.root.join("agent.tmp");
+    if temporary.exists() { crate::platform::validate_private_path(&temporary, false)?; std::fs::remove_file(temporary)?; }
+    storage::write_json(&store.root.join("agent.json"), &AgentLease { schema_version: 1, device: device.into(), epoch: epoch.clone() }).map_err(io::Error::from)?;
+    Ok((agent, epoch))
+}
+fn agent_epoch(store: &Store, device: &str) -> io::Result<String> {
+    require_agent(store)?; let path = store.root.join("agent.json"); crate::platform::validate_private_path(&path, false)?;
+    let lease: AgentLease = serde_json::from_slice(&std::fs::read(path)?).map_err(|error| invalid(format!("invalid Agent lease: {error}")))?;
+    if lease.schema_version != 1 || lease.device != device || !handoff::is_digest(&lease.epoch) { return Err(invalid("Agent lease identity/version differs")); }
+    Ok(lease.epoch)
+}
+fn recover_shutdown(store: &Store, ids: &mut Vec<String>) -> io::Result<()> {
+    let mut busy = Vec::new();
+    for id in ids.drain(..) {
+        let _lock = match store.lock(&handoff::digest(&("session", &id))?) { Ok(lock) => lock, Err(error) if error.kind() == io::ErrorKind::WouldBlock => { busy.push(id); continue; }, Err(error) => return Err(error) };
+        let mut saved = store.session(&id)?.ok_or_else(|| invalid("shutdown recovery session disappeared"))?;
+        saved.shutdown_outcome = Some("unknown after Agent restart; shutdown will not be repeated".into()); saved.result_code = Some(6); saved.last_error = saved.shutdown_outcome.clone(); store.cleanup_temporary("sessions", &id)?; store.save_session(&saved)?;
+    }
+    *ids = busy; Ok(())
+}
 struct Incoming { header: protocol::ManifestHeader, manifest: handoff::Manifest, cursor: u64 }
 pub struct Engine<'a> {
     config: &'a HandoffConfig, config_path: &'a Path, store: &'a Store, peer: &'a str,
@@ -237,6 +263,7 @@ pub struct Engine<'a> {
     _lock: session::Lock, _session_lock: session::Lock, modes: bool, scan: Option<Scan>, incoming: Option<Incoming>,
     plan: Option<handoff::Plan>, target: Option<handoff::TargetTransaction>,
     reader: Option<(String, String, File, u64)>,
+    epoch: String, live_completion: bool, shutdown_roots: Option<BTreeMap<String, std::path::PathBuf>>,
 }
 impl<'a> Engine<'a> {
     pub fn open(config: &'a HandoffConfig, config_path: &'a Path, store: &'a Store, peer: &'a str, mut request: session::Request, attempt: u64, negotiated: &Negotiated) -> io::Result<Self> {
@@ -248,7 +275,7 @@ impl<'a> Engine<'a> {
         }
         let connector = if config.peers[peer].connect { &config.device.name } else { &negotiated.peer.device };
         if &request.connector != connector { return Err(handoff::failure(2, "session Connector contradicts reciprocal configuration")); }
-        if request.shutdown_requested { return Err(handoff::failure(2, "Source shutdown is not enabled by the current command contract")); }
+        let epoch = agent_epoch(store, &config.device.name)?;
         let fingerprint = negotiated.fingerprints.get(&request.profile).ok_or_else(|| handoff::failure(2, "profile was not negotiated"))?.clone();
         let key = handoff::baseline_key(&request.source, &request.target, &fingerprint)?;
         let lock = store.lock(&key)?;
@@ -285,8 +312,9 @@ impl<'a> Engine<'a> {
             store.transition(&mut saved, State::Connected, None)?;
         }
         let _ = profile;
+        let shutdown_roots = (request.shutdown_requested && request.source == config.device.name).then(|| negotiated.peer.profiles[&request.profile].roots.clone());
         Ok(Self { config, config_path, store, peer, request, session: saved, key, _lock: lock, _session_lock: session_lock, modes: negotiated.unix_mode,
-            scan: None, incoming: None, plan: None, target: None, reader: None })
+            scan: None, incoming: None, plan: None, target: None, reader: None, epoch, live_completion: false, shutdown_roots })
     }
     fn source(&self) -> bool { self.session.source == self.config.device.name }
     fn check_cancel(&self) -> io::Result<()> {
@@ -354,6 +382,7 @@ impl<'a> Engine<'a> {
     pub fn prepare(&mut self, source_id: &str, target_id: &str, baseline_id: Option<String>, approval: Option<String>) -> io::Result<Body> {
         use session::{ActiveCommit, Decision, State};
         self.check_cancel()?;
+        if approval != self.request.approve_initial { return Err(handoff::failure(2, "peer cannot replace the requester's immutable initial approval")); }
         let source: handoff::Manifest = self.store.immutable("manifests", source_id)?;
         let target: handoff::Manifest = self.store.immutable("manifests", target_id)?;
         handoff::validate_manifest(&source, !self.source() && cfg!(windows))?;
@@ -541,12 +570,14 @@ impl<'a> Engine<'a> {
         let receipt = self.session.receiver_receipt.clone().ok_or_else(|| invalid("missing receiver receipt"))?;
         let ack = self.session.source_ack.clone().ok_or_else(|| invalid("missing Source ack"))?;
         self.advance_committed(receipt, ack)?;
+        let was_completed = matches!(self.session.state, session::State::Completed | session::State::ShutdownRequested);
         let outcome = self.verify();
-        let code = match &outcome { Ok(_) => 0, Err(error) => handoff::error_code(error) };
+        let code = match &outcome { Ok(_) => if self.session.shutdown_outcome.is_some() { self.session.result_code.unwrap_or(6) } else { 0 }, Err(error) => handoff::error_code(error) };
+        if code == 0 && !was_completed && self.session.completion_epoch.is_none() { self.session.completion_epoch = Some(self.epoch.clone()); }
         self.session.result_code = Some(code);
-        let state = match code { 0 => session::State::Completed, 5 => session::State::Cancelled, _ => session::State::Failed };
-        self.store.transition(&mut self.session, state, outcome.err().map(|error| error.to_string()))?;
-        Ok(code)
+        let error = if code == 6 { self.session.last_error.clone().or(self.session.shutdown_outcome.clone()) } else { outcome.err().map(|error| error.to_string()) };
+        let state = if self.session.state == session::State::ShutdownRequested { session::State::ShutdownRequested } else { match code { 0 | 6 => session::State::Completed, 5 => session::State::Cancelled, _ => session::State::Failed } };
+        self.store.transition(&mut self.session, state, error)?; Ok(code)
     }
     fn confirm(&mut self, binding: &session::Binding, source_result: Option<u8>) -> io::Result<Body> {
         if &self.session.binding()? != binding { return Err(handoff::failure(2, "final confirmation binding mismatch")); }
@@ -554,15 +585,18 @@ impl<'a> Engine<'a> {
             if source_result.is_some() { return Err(handoff::failure(2, "peer cannot assign the Source result")); }
             self.finish_source()?
         } else {
-            let code = source_result.filter(|code| *code <= 5).ok_or_else(|| invalid("Source completion result required"))?;
+            let code = source_result.filter(|code| *code <= 6).ok_or_else(|| invalid("Source completion result required"))?;
             if self.session.source_ack.is_none() || !matches!(self.active()?.map(|active| active.decision), Some(session::Decision::Committed)) && !self.request.verify_only { return Err(invalid("Target has not committed Source ack")); }
             if code == 0 { self.cleanup()?; }
             else {
                 self.session.result_code = Some(code);
-                self.store.transition(&mut self.session, if code == 5 { session::State::Cancelled } else { session::State::Failed }, Some("committed transfer retained; Source final verification/cancellation failed; quarantine preserved".into()))?;
+                if code == 6 { self.session.shutdown_outcome = Some("Source shutdown failed or unknown; transfer committed".into()); self.store.save_session(&self.session)?; }
+                else if self.session.state == session::State::ShutdownRequested { self.session.last_error = Some("Source final verification/cancellation failed after shutdown intent".into()); self.store.save_session(&self.session)?; }
+                else { self.store.transition(&mut self.session, if code == 5 { session::State::Cancelled } else { session::State::Failed }, Some("committed transfer retained; Source final verification/cancellation failed; quarantine preserved".into()))?; }
             }
             code
         };
+        if self.source() && code == 0 { self.live_completion = true; }
         self.session.completion_confirmed = true; self.store.save_session(&self.session)?;
         Ok(Body::Confirmed { binding: binding.clone(), result_code: code, error: self.session.last_error.clone() })
     }
@@ -575,6 +609,67 @@ impl<'a> Engine<'a> {
             self.target = Some(handoff::TargetTransaction::recover(self.config, self.config_path, &self.session, plan, scan, self.modes)?);
         }
         self.target.as_mut().unwrap().cleanup()
+    }
+    fn shutdown_intent(&mut self, binding: &session::Binding) -> io::Result<()> {
+        self.check_cancel()?;
+        if &self.session.binding()? != binding || !self.request.shutdown_requested || self.request.verify_only || self.session.source_ack.is_none()
+            || !self.active()?.is_some_and(|active| active.binding == *binding && active.decision == session::Decision::Committed) { return Err(handoff::failure(2, "shutdown intent requires this committed, explicitly requested session")); }
+        self.session.shutdown_outcome = Some("unknown: Source shutdown request pending".into()); self.session.result_code = None;
+        self.store.transition(&mut self.session, session::State::ShutdownRequested, None)
+    }
+    fn shutdown_result(&mut self, binding: &session::Binding, code: u8, outcome: String) -> io::Result<Body> {
+        if &self.session.binding()? != binding || !self.request.shutdown_requested || code > 6 || self.session.source_ack.is_none() { return Err(handoff::failure(2, "shutdown result binding differs")); }
+        self.session.shutdown_outcome = Some(outcome.clone()); self.session.result_code = Some(code);
+        self.session.last_error = (code != 0).then(|| outcome.clone()); self.session.completion_confirmed = true;
+        self.session.cancel_generation = self.store.cancel_generation(&self.session.session_id)?;
+        self.store.save_session(&self.session)?;
+        Ok(Body::ShutdownResult { binding: binding.clone(), result_code: code, outcome })
+    }
+    fn shutdown_with(&mut self, binding: &session::Binding, adapter: impl FnOnce() -> io::Result<()>) -> io::Result<Body> {
+        if !self.source() || &self.session.binding()? != binding || !self.request.shutdown_requested || self.request.verify_only { return Err(handoff::failure(2, "only the explicitly requested Source may shut down")); }
+        if let Some(outcome) = self.session.shutdown_outcome.clone() { return self.shutdown_result(binding, self.session.result_code.unwrap_or(6), outcome); }
+        if self.session.state != session::State::Completed || !self.session.completion_confirmed || !self.live_completion || self.session.exit_code() != 0 || self.session.conflicts != 0 { return Err(handoff::failure(2, "shutdown requires successful completion confirmed on this connection")); }
+        let generation = self.store.lock(&handoff::digest(&"agent-generation")?);
+        let checks = (|| -> io::Result<()> {
+            self.check_cancel()?;
+            let _ = generation.as_ref().map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+            if agent_epoch(self.store, &self.config.device.name)? != self.epoch || self.session.completion_epoch.as_ref() != Some(&self.epoch) { return Err(handoff::failure(6, "completion belongs to a previous Agent execution; shutdown disarmed")); }
+            if std::fs::canonicalize(self.config_path)? != self.config_path { return Err(handoff::failure(6, "Source configuration path changed")); }
+            let fresh = crate::configure::get_handoff_config(self.config_path).map_err(|_| handoff::failure(6, "Source configuration no longer validates; inspect the local configuration"))?;
+            let profile = fresh.profiles.get(&self.session.profile).ok_or_else(|| handoff::failure(6, "Source profile removed"))?;
+            if fresh.device.name != self.session.source || fresh.agent.state_dir != self.store.root || profile.peer != self.peer
+                || !self.config.profiles[&self.session.profile].allow_source_shutdown || !profile.allow_source_shutdown
+                || fresh.peers.get(self.peer).map(|peer| peer.connect) != self.config.peers.get(self.peer).map(|peer| peer.connect)
+                || profile.paths.iter().any(|mapping| !self.config.profiles[&self.session.profile].paths.iter().any(|old| old.id == mapping.id && old.remote_path == mapping.remote_path))
+                || fresh.profile_fingerprint(&self.session.profile, self.shutdown_roots.as_ref().ok_or_else(|| invalid("missing negotiated shutdown roots"))?)? != binding.profile_fingerprint {
+                return Err(handoff::failure(6, "Source shutdown denied by current local approval/identity/profile policy"));
+            }
+            let record = self.store.profile(&self.key)?;
+            let active = record.active_commit.ok_or_else(|| invalid("missing shutdown commit"))?;
+            if active.binding != *binding || active.decision != session::Decision::Committed || active.receipt != self.session.receiver_receipt || active.source_ack != self.session.source_ack
+                || record.baseline.as_ref().map(|pointer| (&pointer.session_id, &pointer.manifest_id)) != Some((&binding.session_id, &binding.manifest_id)) { return Err(handoff::failure(6, "shutdown receipt/ack/Baseline proof differs")); }
+            let plan: handoff::Plan = self.store.immutable("plans", self.session.plan_id.as_deref().ok_or_else(|| invalid("shutdown plan missing"))?)?;
+            if !plan.conflicts.is_empty() || handoff::digest(&plan.expected_manifest)? != binding.manifest_id { return Err(handoff::failure(6, "shutdown plan is not verified/conflict-free")); }
+            self.verify()?; self.check_cancel()
+        })();
+        if let Err(error) = checks {
+            let code = match handoff::error_code(&error) { 4 => 4, 5 => 5, _ => 6 };
+            if code == 4 || code == 5 { self.session.result_code = Some(code); self.store.transition(&mut self.session, if code == 5 { session::State::Cancelled } else { session::State::Failed }, Some(error.to_string()))?; }
+            return self.shutdown_result(binding, code, format!("not requested: {error}"));
+        }
+        self.shutdown_intent(binding)?;
+        let result = self.check_cancel().and_then(|_| adapter());
+        match result {
+            Ok(()) => self.shutdown_result(binding, 0, "accepted by OS; physical power-off not observed".into()),
+            Err(error) => self.shutdown_result(binding, if handoff::error_code(&error) == 5 { 5 } else { 6 }, format!("shutdown failed or not requested: {error}")),
+        }
+    }
+    fn shutdown_message(&mut self, binding: &session::Binding) -> io::Result<Body> {
+        if &self.session.binding()? != binding || !self.request.shutdown_requested { return Err(handoff::failure(2, "shutdown message binding/request differs")); }
+        if self.source() { return self.shutdown_with(binding, crate::platform::request_shutdown); }
+        if self.session.state != session::State::Completed || self.session.exit_code() != 0 || !self.session.completion_confirmed { return Err(handoff::failure(2, "Target is not successfully confirmed")); }
+        self.verify()?; self.shutdown_intent(binding)?;
+        Ok(Body::ShutdownReady { binding: binding.clone() })
     }
     fn adopt_unprepared_target(&mut self, remote: &protocol::SessionInfo) -> io::Result<()> {
         if self.source() || self.session.plan_id.is_some() || remote.plan_id.is_none() { return Ok(()); }
@@ -633,6 +728,7 @@ impl<'a> Engine<'a> {
         Ok(Body::Aborted {})
     }
     pub fn fail(&mut self, error: &io::Error) -> io::Result<()> {
+        if self.session.state == session::State::ShutdownRequested { return Ok(()); }
         let code = handoff::error_code(error); self.session.result_code = Some(code); self.session.last_error = Some(error.to_string());
         self.session.cancel_generation = self.store.cancel_generation(&self.session.session_id)?;
         if self.session.state == session::State::Completed && !matches!(code, 4 | 5) { return self.store.save_session(&self.session); }
@@ -657,6 +753,8 @@ impl<'a> Engine<'a> {
                 else { self.acknowledge_source(receipt.clone()).map(|source_ack| Body::Ack { source_ack }) }
             } else { self.acknowledge_target(receipt.clone(), source_ack.clone().ok_or_else(|| invalid("Source ack required"))?).map(|_| Body::Confirmed { binding: receipt.binding.clone(), result_code: 0, error: None }) },
             Body::Confirm { binding, source_result } => self.confirm(binding, *source_result),
+            Body::Shutdown { binding } => self.shutdown_message(binding),
+            Body::ShutdownResult { binding, result_code, outcome } if !self.source() && self.session.state == session::State::ShutdownRequested => self.shutdown_result(binding, *result_code, outcome.clone()),
             Body::AbortAttempt { binding, finished } => self.abort(binding, *finished),
             Body::Status {} => self.info().map(|session| Body::SessionInfo { session }),
             Body::Cancel {} => {
@@ -741,6 +839,29 @@ fn abort_pair<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>) -> io:
     }
     Ok(())
 }
+fn finish_shutdown<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>, binding: &session::Binding, code: u8) -> io::Result<u8> {
+    if !engine.request.shutdown_requested || code != 0 { return Ok(code); }
+    if engine.source() {
+        let readiness = call(rpc, Body::Shutdown { binding: binding.clone() });
+        let result = match readiness {
+            Ok(Body::ShutdownReady { binding: actual }) if actual == *binding => { engine.live_completion = true; engine.shutdown_with(binding, crate::platform::request_shutdown)? },
+            other => engine.shutdown_result(binding, 6, format!("not requested: live Target readiness was not confirmed: {other:?}"))?,
+        };
+        let Body::ShutdownResult { result_code, .. } = &result else { return Err(invalid("Source shutdown outcome missing")); }; let result_code = *result_code;
+        if let Err(error) = call(rpc, result) { eprintln!("{}: Source outcome saved locally; Target notification failed: {error}", binding.session_id); }
+        Ok(result_code)
+    } else {
+        engine.verify()?; engine.shutdown_intent(binding)?;
+        if let Err(error) = engine.check_cancel() { engine.shutdown_result(binding, 5, format!("not requested: {error}"))?; call(rpc, Body::Cancel {})?; return Ok(5); }
+        let result = call(rpc, Body::Shutdown { binding: binding.clone() });
+        let (code, outcome) = match result {
+            Ok(Body::ShutdownResult { binding: actual, result_code, outcome }) if actual == *binding => (result_code, outcome),
+            Ok(_) => (6, "unknown: Source shutdown response binding/type differs; not repeated".into()),
+            Err(error) => (6, format!("unknown: Source shutdown response lost; not repeated: {error}")),
+        };
+        engine.shutdown_result(binding, code, outcome)?; Ok(code)
+    }
+}
 fn finish_pair<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>, remote: &protocol::SessionInfo) -> io::Result<u8> {
     let receipt = if engine.source() {
         match remote.receipt.clone().or(engine.session.receiver_receipt.clone()) {
@@ -769,15 +890,17 @@ fn finish_pair<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>, remot
                 engine.store.transition(&mut engine.session, if code == 5 { session::State::Cancelled } else { session::State::Failed }, Some(error.to_string()))?;
             }
         }
-        Ok(code)
+        finish_shutdown(engine, rpc, &binding, code)
     } else {
         let ack = match call(rpc, Body::Acknowledge { receipt: receipt.clone(), source_ack: None })? { Body::Ack { source_ack } => source_ack, _ => return Err(invalid("Source acknowledgement missing")) };
         engine.acknowledge_target(receipt, ack)?;
         let (code, error) = expect_confirmed(call(rpc, Body::Confirm { binding: binding.clone(), source_result: None })?, &binding)?;
-        if code == 0 { engine.verify()?; engine.cleanup()?; }
-        else { engine.session.result_code = Some(code); engine.store.transition(&mut engine.session, if code == 5 { session::State::Cancelled } else { session::State::Failed }, error)?; }
+        if code == 0 || code == 6 {
+            engine.verify()?; engine.cleanup()?;
+            if code == 6 { engine.session.result_code = Some(6); engine.session.shutdown_outcome = Some(error.clone().unwrap_or_else(|| "Source shutdown failed or unknown".into())); engine.session.last_error = error; }
+        } else { engine.session.result_code = Some(code); engine.store.transition(&mut engine.session, if code == 5 { session::State::Cancelled } else { session::State::Failed }, error)?; }
         engine.session.completion_confirmed = true; engine.store.save_session(&engine.session)?;
-        Ok(code)
+        finish_shutdown(engine, rpc, &binding, code)
     }
 }
 fn transfer_attempt<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>, remote: protocol::SessionInfo) -> io::Result<u8> {
@@ -911,7 +1034,7 @@ pub fn execute<S: Read + Write>(config: &HandoffConfig, config_path: &Path, stor
 
 pub fn serve_stream<S: Read + Write>(stream: &mut S, config: &HandoffConfig, config_path: &Path, peer: &str, store: &Store) -> io::Result<()> {
     let mut engine: Option<Engine<'_>> = None;
-    serve(stream, config, config_path, peer, store, |envelope, negotiated, buffer| {
+    let result = serve(stream, config, config_path, peer, store, |envelope, negotiated, buffer| {
         match &envelope.body {
             Body::Poll {} => {
                 let mut next = None;
@@ -931,7 +1054,14 @@ pub fn serve_stream<S: Read + Write>(stream: &mut S, config: &HandoffConfig, con
             }
             _ => engine.as_mut().ok_or_else(|| invalid("open_session required"))?.dispatch(envelope, buffer),
         }
-    })
+    });
+    if let Some(engine) = &mut engine {
+        if engine.request.shutdown_requested && (engine.session.state == session::State::ShutdownRequested && engine.session.result_code.is_none() || engine.source() && engine.session.state == session::State::Completed && engine.session.shutdown_outcome.is_none()) {
+            let code = if engine.store.cancelled(&engine.session.session_id)? { 5 } else { 6 };
+            engine.shutdown_result(&engine.session.binding()?, code, "unknown or not requested: connection closed before shutdown outcome confirmation; not repeated".into())?;
+        }
+    }
+    result
 }
 pub fn serve_stdio(config: &HandoffConfig, config_path: &Path, peer: &str) -> io::Result<()> {
     let store = Store::open(&config.agent.state_dir)?;
@@ -941,6 +1071,7 @@ fn pending(store: &Store, request: &session::Request) -> io::Result<bool> {
     let Some(session) = store.session(&request.session_id)? else { return Ok(true); };
     if store.cancel_generation(&session.session_id)?.is_some_and(|generation| Some(generation) != session.cancel_generation) && session.state != session::State::ShutdownRequested { return Ok(true); }
     if session.state == session::State::Completed && !session.completion_confirmed { return Ok(true); }
+    if session.state == session::State::Completed && session.shutdown_requested && session.shutdown_outcome.is_none() { return Ok(true); }
     if session.source_ack.is_some() && !session.completion_confirmed { return Ok(true); }
     if !session.completion_confirmed {
         if let Some(fingerprint) = &session.profile_fingerprint {
@@ -964,14 +1095,17 @@ fn restart_delay(now: u64, next: Option<u64>, interval: Duration) -> Duration {
     Duration::from_secs(next.unwrap_or(now).saturating_sub(now).min(interval.as_secs()))
 }
 pub fn run(config: &HandoffConfig, config_path: &Path) -> io::Result<()> {
-    let store = Store::open(&config.agent.state_dir)?; let _agent = store.lock("agent")?;
+    let store = Store::open(&config.agent.state_dir)?; let (_agent, _) = start_agent(&store, &config.device.name)?;
     let interval = config.agent.reconnect_delay()?;
     let mut blocked = BTreeMap::<String, String>::new();
     let mut restart_deadlines = BTreeMap::new();
+    let mut shutdown_recovery = Vec::new();
     for saved in store.sessions()? {
+        if saved.shutdown_requested && (saved.state == session::State::ShutdownRequested || saved.source == config.device.name && saved.state == session::State::Completed && saved.shutdown_outcome.is_none() || saved.shutdown_outcome.is_some() && saved.result_code.is_none()) { shutdown_recovery.push(saved.session_id.clone()); }
         if saved.state == session::State::RetryPending { restart_deadlines.insert(saved.session_id, Instant::now() + restart_delay(session::now(), saved.next_retry_at, interval)); }
     }
     while !STOP.load(std::sync::atomic::Ordering::SeqCst) {
+        recover_shutdown(&store, &mut shutdown_recovery)?;
         for (peer, endpoint) in &config.peers {
             let mut requests = Vec::new();
             for id in store.ids("requests")? {
@@ -1034,14 +1168,14 @@ pub fn run(config: &HandoffConfig, config_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn submit(config: &HandoffConfig, config_path: &Path, profile_name: &str, selected_peer: Option<&str>, pull: bool, verify_only: bool, approval: Option<String>, wait: bool, json: bool) -> io::Result<u8> {
+pub fn submit(config: &HandoffConfig, config_path: &Path, profile_name: &str, selected_peer: Option<&str>, pull: bool, verify_only: bool, approval: Option<String>, wait: bool, shutdown_source: bool, json: bool) -> io::Result<u8> {
     let profile = config.profiles.get(profile_name).ok_or_else(|| handoff::failure(2, "unknown profile"))?;
     if selected_peer.is_some_and(|peer| peer != profile.peer) || approval.as_deref().is_some_and(|id| !handoff::is_digest(id)) { return Err(handoff::failure(2, "peer override or initial approval digest is invalid")); }
     let store = Store::open(&config.agent.state_dir)?;
     let local = &config.device.name; let peer = &profile.peer;
     let request = session::Request { schema_version: 1, session_id: store.new_id(local)?, requester: local.clone(), connector: if config.peers[peer].connect { local.clone() } else { peer.clone() },
         source: if pull { peer.clone() } else { local.clone() }, target: if pull { local.clone() } else { peer.clone() }, peer: peer.clone(), profile: profile_name.into(), created_at: session::now(),
-        shutdown_requested: false, approve_initial: approval, wait, verify_only };
+        shutdown_requested: shutdown_source, approve_initial: approval, wait, verify_only };
     store.submit(&request)?;
     let availability = require_agent(&store);
     if let Err(error) = &availability { if error.kind() != io::ErrorKind::NotConnected { return Err(availability.unwrap_err()); } }
@@ -1058,7 +1192,8 @@ pub fn submit(config: &HandoffConfig, config_path: &Path, profile_name: &str, se
             return Ok(130);
         }
         if let Some(session) = store.session(&request.session_id)? {
-            if (session.state.terminal() && (session.state != session::State::Completed || session.completion_confirmed)) || session.state == session::State::RetryPending {
+            let shutdown_pending = session.shutdown_requested && matches!(session.state, session::State::Completed | session::State::ShutdownRequested) && (session.shutdown_outcome.is_none() || session.result_code.is_none());
+            if session.state.terminal() && (session.state != session::State::Completed || session.completion_confirmed) && !shutdown_pending || session.state == session::State::RetryPending {
                 print_result(&session, json)?; return Ok(session.exit_code());
             }
         }
@@ -1135,7 +1270,7 @@ remote_path = "./{peer}"
         let fixture = Fixture::new(); let (a, _) = fixture.config("a", "b", true); let (b, bp) = fixture.config("b", "a", false);
         fs::create_dir(fixture.0.join("b")).unwrap();
         let data: Vec<u8> = (0..100_000).map(|index| (index % 251) as u8).collect(); fs::write(fixture.0.join("b/source"), &data).unwrap(); fs::write(fixture.0.join("outside"), b"untouched").unwrap();
-        let store = Store::open(&b.agent.state_dir).unwrap(); let _agent = store.lock("agent").unwrap();
+        let store = Store::open(&b.agent.state_dir).unwrap(); let (_agent, _) = start_agent(&store, "b").unwrap();
         let scan = handoff::scan_profile(&b.profiles["dev"], true, false).unwrap();
         let root = storage::open_directory(&fixture.0.join("b")).unwrap(); let mut options = OpenOptions::new(); options.write(true).create_new(true);
         let mut staged = storage::open_file_nofollow(&root, OsStr::new("stage"), &options).unwrap();
@@ -1176,7 +1311,7 @@ remote_path = "./{peer}"
     fn transfer(fixture: &Fixture, request: &session::Request) -> io::Result<u8> {
         let (a, ap) = fixture.config("a", "b", true); let (b, bp) = fixture.config("b", "a", false);
         let sa = Store::open(&a.agent.state_dir).unwrap(); let sb = Store::open(&b.agent.state_dir).unwrap();
-        let _aa = sa.lock("agent").unwrap(); let _ab = sb.lock("agent").unwrap(); sa.submit(request).unwrap();
+        let (_aa, _) = start_agent(&sa, "a").unwrap(); let (_ab, _) = start_agent(&sb, "b").unwrap(); sa.submit(request).unwrap();
         let (client, mut server) = pair();
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| serve_stream(&mut server, &b, &bp, "a", &sb));
@@ -1223,15 +1358,17 @@ remote_path = "./{peer}"
             let fixture = Fixture::new(); fs::create_dir(fixture.0.join("a")).unwrap(); fs::create_dir(fixture.0.join("b")).unwrap();
             fs::write(fixture.0.join("a/file"), b"new").unwrap(); fs::write(fixture.0.join("b/file"), b"old").unwrap();
             let (a, _) = fixture.config("a", "b", true); let (b, bp) = fixture.config("b", "a", false);
-            let store = Store::open(&b.agent.state_dir).unwrap(); let _agent = store.lock("agent").unwrap();
-            let mut request = request(&store, false, None); request.requester = "a".into();
+            let store = Store::open(&b.agent.state_dir).unwrap(); let (_agent, _) = start_agent(&store, "b").unwrap();
             let negotiated = validate_hello(&b, &bp, "a", hello(&a, "b").unwrap()).unwrap();
-            let mut engine = Engine::open(&b, &bp, &store, "a", request, 1, &negotiated).unwrap();
-            engine.scan_begin(None).unwrap();
             let source = handoff::scan_profile(&a.profiles["dev"], true, negotiated.unix_mode).unwrap().manifest;
             let target = handoff::scan_profile(&b.profiles["dev"], false, negotiated.unix_mode).unwrap().manifest;
+            let approval = handoff::approval_digest("a", "b", &negotiated.fingerprints["dev"], &source, &target).unwrap();
+            let mut request = request(&store, false, Some(approval.clone())); request.requester = "a".into();
+            let mut engine = Engine::open(&b, &bp, &store, "a", request, 1, &negotiated).unwrap();
+            engine.scan_begin(None).unwrap();
             let source_id = store.put_immutable("manifests", &source).unwrap(); let target_id = store.put_immutable("manifests", &target).unwrap();
-            let approval = handoff::approval_digest("a", "b", engine.session.profile_fingerprint.as_deref().unwrap(), &source, &target).unwrap();
+            assert_eq!(handoff::error_code(&engine.prepare(&source_id, &target_id, None, None).unwrap_err()), 2);
+            assert_eq!(fs::read(fixture.0.join("b/file")).unwrap(), b"old");
             engine.prepare(&source_id, &target_id, None, Some(approval)).unwrap();
             if corrupt {
                 assert_eq!(handoff::error_code(&engine.write_chunk("work", "file", 0, b"bad").unwrap_err()), 4);
@@ -1265,5 +1402,57 @@ remote_path = "./{peer}"
         let (b, _) = fixture.config("b", "a", false); let target = Store::open(&b.agent.state_dir).unwrap();
         for store in [&store, &target] { assert_eq!(store.session(&request.session_id).unwrap().unwrap().state, session::State::Cancelled); assert!(!pending(store, &request).unwrap()); }
         assert_eq!(fs::read(fixture.0.join("a/keep")).unwrap(), b"keep"); assert!(!fixture.0.join("b").exists());
+    }
+    #[test]
+    fn shutdown_requires_live_local_source_proofs_and_never_replays_after_restart() {
+        for case in ["success", "adapter_error", "denied", "revoked", "changed", "cancel", "no_request", "no_live", "incomplete", "conflict", "stale_binding", "wrong_target", "old_completion", "crash", "requester_target"] {
+            let fixture = Fixture::new();
+            for device in ["a", "b"] { fs::create_dir(fixture.0.join(device)).unwrap(); fs::write(fixture.0.join(device).join("file"), b"value").unwrap(); }
+            let (mut a, ap) = fixture.config("a", "b", true); let (b, bp) = fixture.config("b", "a", false);
+            if case != "denied" { a.profiles.get_mut("dev").unwrap().allow_source_shutdown = true; fs::write(&ap, fs::read_to_string(&ap).unwrap().replace("[profiles.dev]", "[profiles.dev]\nallow_source_shutdown=true")).unwrap(); }
+            let sa = Store::open(&a.agent.state_dir).unwrap(); let sb = Store::open(&b.agent.state_dir).unwrap();
+            let (aa, _) = start_agent(&sa, "a").unwrap(); let (_ab, _) = start_agent(&sb, "b").unwrap();
+            let na = validate_hello(&a, &ap, "b", hello(&b, "a").unwrap()).unwrap(); let nb = validate_hello(&b, &bp, "a", hello(&a, "b").unwrap()).unwrap();
+            let initial = handoff::scan_profile(&a.profiles["dev"], true, na.unix_mode).unwrap().manifest;
+            let mut request = request(&sa, false, None); request.shutdown_requested = case != "no_request";
+            request.approve_initial = Some(handoff::approval_digest("a", "b", &na.fingerprints["dev"], &initial, &initial).unwrap());
+            if case == "requester_target" { request.requester = "b".into(); let mut original = request.clone(); original.peer = "a".into(); sb.submit(&original).unwrap(); }
+            sa.submit(&request).unwrap();
+            let mut source = Engine::open(&a, &ap, &sa, "b", request.clone(), 1, &na).unwrap(); let mut target = Engine::open(&b, &bp, &sb, "a", request.clone(), 1, &nb).unwrap();
+            source.scan_begin(None).unwrap(); target.scan_begin(None).unwrap();
+            let manifest = source.scan.as_ref().unwrap().manifest.clone(); let id = sa.put_immutable("manifests", &manifest).unwrap(); sb.put_immutable("manifests", &manifest).unwrap();
+            let approval = handoff::approval_digest("a", "b", source.session.profile_fingerprint.as_deref().unwrap(), &manifest, &manifest).unwrap();
+            source.prepare(&id, &id, None, Some(approval.clone())).unwrap(); target.prepare(&id, &id, None, Some(approval)).unwrap();
+            source.verify().unwrap(); target.verify().unwrap(); let receipt = target.receiver_commit().unwrap(); let ack = source.acknowledge_source(receipt.clone()).unwrap();
+            target.acknowledge_target(receipt, ack).unwrap(); let binding = source.session.binding().unwrap(); source.confirm(&binding, None).unwrap(); target.confirm(&binding, Some(0)).unwrap();
+            let mut calls = 0;
+            if case == "old_completion" || case == "crash" {
+                if case == "crash" { source.shutdown_intent(&binding).unwrap(); }
+                drop(source); drop(aa); let (_new_agent, _) = start_agent(&sa, "a").unwrap();
+                if case == "crash" { let mut ids = vec![request.session_id.clone()]; recover_shutdown(&sa, &mut ids).unwrap(); assert!(ids.is_empty()); }
+                let mut recovered = Engine::open(&a, &ap, &sa, "b", request.clone(), 1, &na).unwrap();
+                if case == "old_completion" { target.verify().unwrap(); recovered.confirm(&binding, None).unwrap(); }
+                let Body::ShutdownResult { result_code, .. } = recovered.shutdown_with(&binding, || { calls += 1; Ok(()) }).unwrap() else { panic!("missing outcome") };
+                assert_eq!(result_code, 6); assert_eq!(calls, 0); continue;
+            }
+            if case == "revoked" { fs::write(&ap, fs::read_to_string(&ap).unwrap().replace("allow_source_shutdown=true", "allow_source_shutdown=false")).unwrap(); }
+            if case == "changed" { fs::write(fixture.0.join("a/file"), b"changed").unwrap(); }
+            if case == "cancel" { sa.cancel(&request.session_id).unwrap(); }
+            if case == "no_live" { source.live_completion = false; }
+            if case == "incomplete" { source.session.state = session::State::Verifying; }
+            if case == "conflict" { source.session.conflicts = 1; }
+            let mut supplied = binding.clone(); if case == "stale_binding" { supplied.attempt += 1; }
+            let result = if case == "wrong_target" { target.shutdown_with(&supplied, || { calls += 1; Ok(()) }) }
+                else { source.shutdown_with(&supplied, || { calls += 1;
+                    let saved = sa.session(&request.session_id)?.unwrap(); assert_eq!(saved.state, session::State::ShutdownRequested); assert!(saved.result_code.is_none());
+                    if case == "adapter_error" { Err(io::Error::new(io::ErrorKind::PermissionDenied, "native shutdown denied")) } else { Ok(()) }
+                }) };
+            let code = match result { Ok(Body::ShutdownResult { result_code, .. }) => result_code, Err(error) => handoff::error_code(&error), _ => panic!("missing shutdown outcome") };
+            let expected = match case { "success" | "requester_target" => 0, "adapter_error" | "denied" | "revoked" => 6, "changed" => 4, "cancel" => 5, _ => 2 };
+            assert_eq!(code, expected, "{case}"); assert_eq!(calls, usize::from(matches!(case, "success" | "requester_target" | "adapter_error")), "{case}");
+            assert_eq!(sa.profile(&source.key).unwrap().baseline.unwrap().session_id, request.session_id);
+            if matches!(case, "success" | "requester_target" | "adapter_error") { source.shutdown_with(&binding, || { calls += 1; Ok(()) }).unwrap(); assert_eq!(calls, 1); }
+            assert_eq!(fs::read(fixture.0.join("b/file")).unwrap(), b"value");
+        }
     }
 }

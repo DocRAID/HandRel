@@ -68,6 +68,12 @@ delete_policy = "tracked-only" # Or "none"; unknown Target entries are never sil
 # The first Baseline needs an exact snapshot/role/policy digest approval, even for equal trees.
 # Empty directories are included. NFC/case aliases, type conflicts and unknown Target data stop application.
 allow_source_shutdown = false # Local approval only, never changed by a peer; disabled by default.
+# `handoff` / `pull --shutdown-source` also requires this Source-local approval; requester/Connector cannot override it.
+# Approval is reloaded immediately before a native request, after bound receipts and fresh verification.
+# Linux uses systemctl --no-ask-password poweroff; macOS uses System Events (local Automation consent).
+# Windows temporarily enables only SeShutdownPrivilege; no elevation, forced app close or remote shutdown.
+# Native failure/lost outcome is code 6 without undoing committed transfer; accepted by OS is not observed power-off.
+# A durable SHUTDOWN_REQUESTED intent is never automatically repeated after crash/restart.
 allow_protected_paths = false # Local opt-in for protected paths; keep false for ordinary work.
 
 [[profiles.dev.paths]]

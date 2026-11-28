@@ -382,6 +382,40 @@ pub fn autostart(config: &Path, state: &Path, remove: bool) -> io::Result<()> {
     return Err(io::Error::new(io::ErrorKind::Unsupported, "user autostart is not supported on this OS"));
     Ok(())
 }
+pub fn request_shutdown() -> io::Result<()> {
+    #[cfg(target_os="linux")]
+    { native_output(std::process::Command::new("systemctl").args(["--no-ask-password", "poweroff"]))?; }
+    #[cfg(target_os="macos")]
+    { native_output(std::process::Command::new("osascript").args(["-e", "tell application \"System Events\" to shut down"]))?; }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, SetLastError, ERROR_NOT_ALL_ASSIGNED};
+        use windows_sys::Win32::Security::*;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        use windows_sys::Win32::System::Shutdown::*;
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) == 0 { return Err(io::Error::last_os_error()); }
+        let result = (|| {
+            let mut luid = std::mem::zeroed();
+            if LookupPrivilegeValueW(std::ptr::null(), SE_SHUTDOWN_NAME, &mut luid) == 0 { return Err(io::Error::last_os_error()); }
+            let privileges = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }] };
+            let mut previous: TOKEN_PRIVILEGES = std::mem::zeroed(); let mut length = 0;
+            SetLastError(0);
+            if AdjustTokenPrivileges(token, 0, &privileges, std::mem::size_of_val(&previous) as u32, &mut previous, &mut length) == 0 { return Err(io::Error::last_os_error()); }
+            let grant_error = GetLastError();
+            let requested = if grant_error == ERROR_NOT_ALL_ASSIGNED { Err(io::Error::from_raw_os_error(grant_error as i32)) }
+                else if InitiateSystemShutdownExW(std::ptr::null(), std::ptr::null(), 0, 0, 0, SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_MAINTENANCE | SHTDN_REASON_FLAG_PLANNED) == 0 { Err(io::Error::last_os_error()) } else { Ok(()) };
+            SetLastError(0);
+            let restored = AdjustTokenPrivileges(token, 0, &previous, 0, std::ptr::null_mut(), std::ptr::null_mut()); let restore_error = GetLastError();
+            if restored == 0 || restore_error == ERROR_NOT_ALL_ASSIGNED { return Err(io::Error::other(format!("shutdown result {requested:?}; restoring shutdown privilege failed: {}", io::Error::from_raw_os_error(restore_error as i32)))); }
+            requested
+        })();
+        CloseHandle(token); result?;
+    }
+    #[cfg(not(any(target_os="linux", target_os="macos", windows)))]
+    return Err(io::Error::new(io::ErrorKind::Unsupported, "native shutdown is not supported on this OS"));
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -75,8 +75,8 @@ enum Commands {
     Cancel { session_id: String },
     Agent { #[command(subcommand)] command: AgentCommand },
     Push { profile: String, #[arg(long)] to: Option<String>, #[arg(long)] approve_initial: Option<String> },
-    Pull { profile: String, #[arg(long)] from: Option<String>, #[arg(long)] approve_initial: Option<String>, #[arg(long)] wait: bool },
-    Handoff { profile: String, #[arg(long)] to: Option<String>, #[arg(long)] approve_initial: Option<String>, #[arg(long)] wait: bool },
+    Pull { profile: String, #[arg(long)] from: Option<String>, #[arg(long)] approve_initial: Option<String>, #[arg(long)] wait: bool, #[arg(long)] shutdown_source: bool },
+    Handoff { profile: String, #[arg(long)] to: Option<String>, #[arg(long)] approve_initial: Option<String>, #[arg(long)] wait: bool, #[arg(long)] shutdown_source: bool },
     Verify { profile: String },
 }
 
@@ -139,6 +139,7 @@ fn run() -> io::Result<u8> {
 
     let is_pull = matches!(&cli.command, Commands::Pull { .. });
     let scheduled = matches!(&cli.command, Commands::Pull { wait: true, .. } | Commands::Handoff { wait: true, .. });
+    let shutdown_source = matches!(&cli.command, Commands::Pull { shutdown_source: true, .. } | Commands::Handoff { shutdown_source: true, .. });
     match cli.command {
         Commands::Agent { command: AgentCommand::Run } => {
             let config_path = fs::canonicalize(&config_path)?; agent::interrupt_handler()?;
@@ -153,11 +154,11 @@ fn run() -> io::Result<u8> {
         Commands::Agent { command: AgentCommand::Serve { .. } } => unreachable!(),
         Commands::Push { profile, to, approve_initial } | Commands::Pull { profile, from: to, approve_initial, .. } | Commands::Handoff { profile, to, approve_initial, .. } => {
             let config_path = fs::canonicalize(&config_path)?; agent::interrupt_handler()?;
-            return agent::submit(&configure::get_handoff_config(&config_path)?, &config_path, &profile, to.as_deref(), is_pull, false, approve_initial, scheduled, cli.json);
+            return agent::submit(&configure::get_handoff_config(&config_path)?, &config_path, &profile, to.as_deref(), is_pull, false, approve_initial, scheduled, shutdown_source, cli.json);
         }
         Commands::Verify { profile } => {
             let config_path = fs::canonicalize(&config_path)?; agent::interrupt_handler()?;
-            return agent::submit(&configure::get_handoff_config(&config_path)?, &config_path, &profile, None, false, true, None, false, cli.json);
+            return agent::submit(&configure::get_handoff_config(&config_path)?, &config_path, &profile, None, false, true, None, false, false, cli.json);
         }
         Commands::Backup { source, targets } => {
             let config = match get_config(&config_path) {

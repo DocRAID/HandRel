@@ -65,7 +65,7 @@ impl Lab {
         let username = user();
         for (device, peer) in [("a", "b"), ("b", "a")] {
             let outbound = device == connector;
-            fs::write(root.join(format!("{device}.toml")), format!("[device]\nname={device:?}\n[agent]\nstate_dir=\"./state-{device}\"\nreconnect_interval=\"1s\"\n[peers.{peer}]\nconnect={outbound}\n{}[profiles.dev]\npeer={peer:?}\nallow_protected_paths={}\n[[profiles.dev.paths]]\nid=\"work\"\nlocal_path=\"./{device}\"\nremote_path=\"./{peer}\"\n", if outbound { format!("host=\"127.0.0.1\"\nport={}\nuser={}\nssh_key=\"./client_key\"\nknown_hosts=\"./known_hosts\"\n", address.port(), toml::Value::String(username.clone())) } else { String::new() }, cfg!(target_os="macos"))).unwrap();
+            fs::write(root.join(format!("{device}.toml")), format!("[device]\nname={device:?}\n[agent]\nstate_dir=\"./state-{device}\"\nreconnect_interval=\"1s\"\n[peers.{peer}]\nconnect={outbound}\n{}[profiles.dev]\npeer={peer:?}\nallow_source_shutdown=false\nallow_protected_paths={}\n[[profiles.dev.paths]]\nid=\"work\"\nlocal_path=\"./{device}\"\nremote_path=\"./{peer}\"\n", if outbound { format!("host=\"127.0.0.1\"\nport={}\nuser={}\nssh_key=\"./client_key\"\nknown_hosts=\"./known_hosts\"\n", address.port(), toml::Value::String(username.clone())) } else { String::new() }, cfg!(target_os="macos"))).unwrap();
         }
         drop(listener);
         let child = Command::new(executable("sshd")).args(["-D", "-e", "-f"]).arg(root.join("sshd_config")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(File::create(root.join("sshd.log")).unwrap()).spawn().expect("cannot start system sshd");
@@ -112,6 +112,19 @@ impl Lab {
                 Err(error) => panic!("session read: {error}"),
             }
             assert!(Instant::now() < deadline, "session {id} never reached {state}; {}", self.logs());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Lab {
+    pub fn wait_result(&self, device: &str, id: &str, code: u8) -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let path = self.root.join(format!("state-{device}/sessions/{id}.json"));
+            let value: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            if value["result_code"] == code { return value; }
+            assert!(Instant::now() < deadline, "missing result {code}: {value}; {}", self.logs());
             std::thread::sleep(Duration::from_millis(10));
         }
     }
