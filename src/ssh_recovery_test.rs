@@ -5,31 +5,25 @@ use crate::util::RemoteSync;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 const TEST_NAME: &str =
     "remote_sync::ssh_recovery_test::interrupted_upload_replays_durable_queue";
 const CHILD_ENV: &str = "FILEDRUST_SSH_RECOVERY_CHILD";
+#[path = "../tests/support/process.rs"]
+mod process;
+use process::OpenSsh;
 
 struct Sandbox(PathBuf);
 
 impl Sandbox {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "filedrust-ssh-recovery-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-        ));
-        fs::create_dir(&path).unwrap();
-        let sandbox = Self(path);
-        fs::set_permissions(&sandbox.0, fs::Permissions::from_mode(0o700)).unwrap();
-        sandbox
+        Self(process::sandbox("ssh-recovery"))
     }
 }
 
@@ -39,82 +33,6 @@ impl Drop for Sandbox {
     }
 }
 
-struct OpenSsh {
-    child: Child,
-    address: SocketAddr,
-}
-
-impl OpenSsh {
-    fn start(root: &Path, deny_rename: bool) -> Self {
-        for name in ["host_key", "client_key"] {
-            let output = Command::new("ssh-keygen")
-                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-                .arg(root.join(name))
-                .output()
-                .expect("real SSH test requires ssh-keygen on PATH");
-            assert!(output.status.success(), "ssh-keygen: {}", String::from_utf8_lossy(&output.stderr));
-        }
-        fs::copy(root.join("client_key.pub"), root.join("authorized_keys")).unwrap();
-        fs::set_permissions(root.join("authorized_keys"), fs::Permissions::from_mode(0o600)).unwrap();
-        let host_key = fs::read_to_string(root.join("host_key.pub")).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        fs::write(root.join("known_hosts"), format!("[127.0.0.1]:{} {host_key}", address.port())).unwrap();
-        // StrictModes rejects /tmp's writable ancestor; the fixture itself is private (0700).
-        fs::write(
-            root.join("sshd_config"),
-            format!(
-                "ListenAddress 127.0.0.1\nPort {}\nHostKey \"{}\"\n\
-                 PidFile \"{}\"\nAuthorizedKeysFile \"{}\"\n\
-                 StrictModes no\nPubkeyAuthentication yes\nAuthenticationMethods publickey\n\
-                 PasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\n\
-                 PermitRootLogin no\nUseDNS no\nLogLevel VERBOSE\nSubsystem sftp internal-sftp{}\n",
-                address.port(),
-                root.join("host_key").display(),
-                root.join("sshd.pid").display(),
-                root.join("authorized_keys").display(),
-                if deny_rename { " -P posix-rename" } else { "" },
-            ),
-        ).unwrap();
-        // OpenSSH re-execs itself and therefore requires an absolute executable path.
-        let executable = Command::new("sh")
-            .args(["-c", "command -v sshd"])
-            .output()
-            .expect("real SSH test requires sh and sshd on PATH");
-        assert!(executable.status.success(), "real SSH test requires sshd on PATH");
-        let executable = String::from_utf8(executable.stdout).unwrap();
-        drop(listener);
-        let child = Command::new(executable.trim())
-            .args(["-D", "-e", "-f"])
-            .arg(root.join("sshd_config"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(fs::File::create(root.join("sshd.log")).unwrap())
-            .spawn()
-            .expect("cannot start private sshd");
-        let mut server = Self { child, address };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
-                break;
-            }
-            assert!(
-                server.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-                "private sshd did not start: {}",
-                fs::read_to_string(root.join("sshd.log")).unwrap()
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        server
-    }
-}
-
-impl Drop for OpenSsh {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 struct InterruptedProxy {
     address: SocketAddr,
@@ -227,7 +145,7 @@ fn verify_posix_rename(root: &Path, server: &OpenSsh, user: &str, available: boo
     fs::write(&temporary, b"new").unwrap();
     fs::write(&destination, b"old").unwrap();
     let result = crate::ssh::posix_rename(
-        &session, temporary.to_str().unwrap(), destination.to_str().unwrap(),
+        &session, &process::sftp_path(&temporary), &process::sftp_path(&destination),
     );
     if !available {
         let error = result.unwrap_err();
@@ -270,14 +188,12 @@ fn run_recovery(root: &Path) {
     let old = b"last successful remote contents\n";
     fs::write(&local, &payload).unwrap();
     fs::write(destination.join("payload"), old).unwrap();
-    let server = OpenSsh::start(root, false);
-    let user = Command::new("id").arg("-un").output().unwrap();
-    assert!(user.status.success());
-    let user = String::from_utf8(user.stdout).unwrap().trim().to_owned();
-    verify_posix_rename(root, &server, &user, true);
+    let server = OpenSsh::sftp(root, false);
+    let user = process::user();
+    verify_posix_rename(root, &server, &user, !cfg!(windows));
     let denied_root = root.join("rename-disabled");
     fs::create_dir(&denied_root).unwrap();
-    let denied = OpenSsh::start(&denied_root, true);
+    let denied = OpenSsh::sftp(&denied_root, true);
     verify_posix_rename(&denied_root, &denied, &user, false);
     drop(denied);
     let config = Config {
@@ -293,7 +209,7 @@ fn run_recovery(root: &Path) {
             target_user: Some(user),
             target_password: None,
             target_ssh_key: Some(root.join("client_key").to_str().unwrap().into()),
-            target_working_dir: Some(destination.to_str().unwrap().into()),
+            target_working_dir: Some(process::sftp_path(&destination)),
             target_port: Some(server.address.port()),
             target_known_hosts: Some(root.join("known_hosts")),
         },
@@ -314,6 +230,13 @@ fn run_recovery(root: &Path) {
         FileAction { act: ActionDetermine::ModifyFile, path: local.clone(), dest: None, tracker: None },
         SystemTime::now(),
     ).unwrap();
+    #[cfg(windows)] {
+        let remote = RemoteSync::new(config.clone()); apply_until_stopped(remote, Arc::clone(&queue));
+        assert_eq!(fs::read(destination.join("payload")).unwrap(), old);
+        assert!(queue.lock().unwrap().front().unwrap().is_some()); drop(queue);
+        assert!(ActionQueue::open(&config).unwrap().front().unwrap().is_some());
+    }
+    #[cfg(not(windows))] {
     let mut proxy = InterruptedProxy::start(server.address, destination.clone());
     let host_key = fs::read_to_string(root.join("host_key.pub")).unwrap();
     fs::OpenOptions::new().append(true).open(root.join("known_hosts")).unwrap()
@@ -346,14 +269,13 @@ fn run_recovery(root: &Path) {
     let remote = RemoteSync::with_test_connection(config.clone(), server.address, root.join("known_hosts"));
     assert!(!remote.is_connected());
     apply_until_stopped(remote, Arc::clone(&queue));
-    assert_eq!(fs::read(destination.join("payload")).unwrap(), payload);
-    assert!(queue.lock().unwrap().front().unwrap().is_none());
+    assert_eq!(fs::read(destination.join("payload")).unwrap(), payload); assert!(queue.lock().unwrap().front().unwrap().is_none());
     drop(queue);
     let reopened = ActionQueue::open(&config).unwrap();
-    assert!(reopened.front().unwrap().is_none());
+    let pending = reopened.front().unwrap();
     let persisted: serde_json::Value = serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
-    assert!(persisted["actions"].as_array().unwrap().is_empty());
-    eprintln!("restarted worker reconnected, replayed exact contents, and durably emptied the queue");
+    assert!(pending.is_none()); assert!(persisted["actions"].as_array().unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -365,11 +287,7 @@ fn interrupted_upload_replays_durable_queue() {
     }
     // The journal uses cwd: isolate it in a child, never mutate process-wide cwd or HOME.
     let sandbox = Sandbox::new();
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", TEST_NAME, "--nocapture"])
-        .env(CHILD_ENV, "1")
-        .current_dir(&sandbox.0)
-        .status()
-        .unwrap();
-    assert!(status.success(), "real SSH recovery subprocess failed: {status}");
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child.args(["--ignored", "--exact", TEST_NAME, "--nocapture"]).env(CHILD_ENV, "1").current_dir(&sandbox.0);
+    process::checked(child);
 }

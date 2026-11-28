@@ -145,7 +145,7 @@ pub fn serve<S: Read + Write>(
         let response = match &request.body {
             Body::Hello { hello: remote } if negotiated.is_none() && request.session_id.is_none() => {
                 negotiated = Some(validate_hello(config, config_path, bound_peer, remote.clone())?);
-                store.peer(bound_peer, None)?;
+                store.peer(bound_peer, None, Some(&remote.os))?;
                 Body::Hello { hello: hello(config, bound_peer)? }
             }
             _ => {
@@ -325,7 +325,7 @@ impl<'a> Engine<'a> {
     pub fn info(&self) -> io::Result<protocol::SessionInfo> {
         let record = self.store.profile(&self.key)?; let mut info = protocol::SessionInfo::from(&self.session);
         if let Some(active) = record.active_commit.filter(|active| active.binding.session_id == self.session.session_id && active.binding.attempt == self.session.attempt) {
-            info.decision = Some(active.decision); info.receipt = active.receipt; info.source_ack = active.source_ack;
+            info.decision = Some(active.decision); info.receipt = active.receipt; info.source_ack = active.source_ack; info.abort_code = active.abort_code;
         }
         info.baseline = record.baseline;
         if !matches!(info.state, session::State::ShutdownRequested | session::State::Cancelled) && self.store.cancelled(&self.session.session_id)? { info.state = session::State::CancelRequested; }
@@ -343,6 +343,8 @@ impl<'a> Engine<'a> {
             return Ok(Body::ScanInfo { header });
         }
         if self.session.state == session::State::Connected { self.store.transition(&mut self.session, session::State::Scanning, None)?; }
+        #[cfg(windows)]
+        if !self.source() && !self.request.verify_only { handoff::restore_windows_directories(self.config, self.config_path, self.store, &self.session)?; }
         let scan = handoff::scan_owned(self.config, self.config_path, self.store, &self.session.profile, self.source(), self.modes)?;
         let id = self.store.put_immutable("manifests", &scan.manifest)?;
         let header = protocol::ManifestHeader { manifest_id: id, mappings: scan.manifest.keys().cloned().collect(), entries: scan.manifest.values().map(|entries| entries.len() as u64).sum() };
@@ -431,7 +433,7 @@ impl<'a> Engine<'a> {
             if active.binding != self.session.binding()? || matches!(active.decision, Decision::AbortRequested | Decision::Aborted) { return Err(handoff::failure(2, "attempt cannot be prepared after an abort decision")); }
         } else {
             let mut record = self.store.profile(&self.key)?;
-            record.active_commit = Some(ActiveCommit { binding: self.session.binding()?, decision: Decision::Prepared, receipt: None, source_ack: None });
+            record.active_commit = Some(ActiveCommit { binding: self.session.binding()?, decision: Decision::Prepared, receipt: None, source_ack: None, abort_code: None });
             self.store.save_profile(&self.key, &record)?;
         }
         self.session.result_code = None;
@@ -534,7 +536,7 @@ impl<'a> Engine<'a> {
         }
         if !self.request.verify_only {
             let plan: handoff::Plan = self.store.immutable("plans", self.session.plan_id.as_deref().ok_or_else(|| invalid("missing acknowledged plan"))?)?;
-            self.session.bytes = plan.operations.iter().filter(|operation| handoff::needs_file_data(operation)).map(|operation| operation.new.as_ref().unwrap().size).sum();
+            self.session.bytes = plan.operations.iter().filter(|operation| handoff::needs_file_data(operation)).try_fold(0u64, |total, operation| total.checked_add(operation.new.as_ref().unwrap().size).ok_or_else(|| invalid("verified byte count overflow")))?;
         }
         self.session.receiver_receipt = Some(receipt); self.session.source_ack = Some(ack.clone());
         if matches!(self.session.state, State::Verifying | State::ReceiverCommitted | State::Connected) { self.store.transition(&mut self.session, State::Acknowledged, None)?; }
@@ -587,6 +589,7 @@ impl<'a> Engine<'a> {
         } else {
             let code = source_result.filter(|code| *code <= 6).ok_or_else(|| invalid("Source completion result required"))?;
             if self.session.source_ack.is_none() || !matches!(self.active()?.map(|active| active.decision), Some(session::Decision::Committed)) && !self.request.verify_only { return Err(invalid("Target has not committed Source ack")); }
+            self.session.completion_confirmed = true;
             if code == 0 { self.cleanup()?; }
             else {
                 self.session.result_code = Some(code);
@@ -608,7 +611,7 @@ impl<'a> Engine<'a> {
             let scan = handoff::scan_owned(self.config, self.config_path, self.store, &self.session.profile, false, self.modes)?;
             self.target = Some(handoff::TargetTransaction::recover(self.config, self.config_path, &self.session, plan, scan, self.modes)?);
         }
-        self.target.as_mut().unwrap().cleanup()
+        self.target.as_mut().unwrap().cleanup(self.store, &self.session)
     }
     fn shutdown_intent(&mut self, binding: &session::Binding) -> io::Result<()> {
         self.check_cancel()?;
@@ -686,8 +689,9 @@ impl<'a> Engine<'a> {
         self.session.source_manifest_id = Some(source_id.into()); self.session.target_manifest_id = Some(target_id.into());
         self.session.plan_id = Some(id); self.session.baseline_id = remote.baseline_id.clone(); self.store.save_session(&self.session)
     }
-    fn abort(&mut self, binding: &session::Binding, finished: bool) -> io::Result<Body> {
-        use session::{ActiveCommit, Decision};
+    fn abort(&mut self, binding: &session::Binding, finished: bool, result_code: Option<u8>) -> io::Result<Body> {
+        use session::{ActiveCommit, Decision, State};
+        if result_code.is_some_and(|code| !matches!(code, 3..=5)) { return Err(handoff::failure(2, "invalid abort result")); }
         if self.session.source_manifest_id.is_none() && self.session.plan_id.is_none() && !self.source() {
             if binding.session_id != self.session.session_id || binding.attempt != self.session.attempt || binding.source != self.session.source || binding.target != self.session.target
                 || self.session.profile_fingerprint.as_ref() != Some(&binding.profile_fingerprint) { return Err(handoff::failure(2, "unprepared abort identity differs")); }
@@ -699,8 +703,13 @@ impl<'a> Engine<'a> {
         let mut record = self.store.profile(&self.key)?;
         if record.active_commit.as_ref().is_some_and(|active| active.binding != *binding && matches!(active.decision, Decision::Committed | Decision::Aborted)) { record.active_commit = None; }
         if record.active_commit.as_ref().is_some_and(|active| active.binding != *binding || matches!(active.decision, Decision::Acknowledged | Decision::Committed)) { return Err(handoff::failure(2, "acknowledged commit cannot be rolled back")); }
-        if record.active_commit.is_none() { record.active_commit = Some(ActiveCommit { binding: binding.clone(), decision: Decision::Prepared, receipt: None, source_ack: None }); }
+        if record.active_commit.is_none() { record.active_commit = Some(ActiveCommit { binding: binding.clone(), decision: Decision::Prepared, receipt: None, source_ack: None, abort_code: None }); }
         let decision = record.active_commit.as_ref().unwrap().decision;
+        if matches!(decision, Decision::AbortRequested | Decision::Aborted) && record.active_commit.as_ref().unwrap().abort_code != result_code {
+            return Err(handoff::failure(2, "abort result differs from the durable decision"));
+        }
+        // None permits a new Source snapshot; terminal corruption/conflict must survive a lost reply.
+        record.active_commit.as_mut().unwrap().abort_code = result_code;
         if self.source() && !finished {
             if decision == Decision::Aborted { return Ok(Body::Aborted {}); }
             record.active_commit.as_mut().unwrap().decision = Decision::AbortRequested; self.store.save_profile(&self.key, &record)?;
@@ -721,9 +730,13 @@ impl<'a> Engine<'a> {
         }
         record.active_commit.as_mut().unwrap().decision = Decision::Aborted; self.store.save_profile(&self.key, &record)?;
         if self.store.cancelled(&self.session.session_id)? {
-            self.session.result_code = Some(5); self.session.completion_confirmed = true;
+            self.session.result_code = Some(5); self.session.completion_confirmed = self.source() || self.session.connector != self.config.device.name;
             self.session.cancel_generation = self.store.cancel_generation(&self.session.session_id)?;
             self.store.transition(&mut self.session, session::State::Cancelled, Some("cancellation confirmed; prior Target attempt restored".into()))?;
+        }
+        else if let Some(code) = result_code {
+            self.session.result_code = Some(code); self.session.completion_confirmed = self.source() || self.session.connector != self.config.device.name;
+            self.store.transition(&mut self.session, if code == 3 { State::Conflict } else if code == 5 { State::Cancelled } else { State::Failed }, Some("terminal abort confirmed; prior Target attempt restored".into()))?;
         }
         Ok(Body::Aborted {})
     }
@@ -731,7 +744,11 @@ impl<'a> Engine<'a> {
         if self.session.state == session::State::ShutdownRequested { return Ok(()); }
         let code = handoff::error_code(error); self.session.result_code = Some(code); self.session.last_error = Some(error.to_string());
         self.session.cancel_generation = self.store.cancel_generation(&self.session.session_id)?;
-        if self.session.state == session::State::Completed && !matches!(code, 4 | 5) { return self.store.save_session(&self.session); }
+        if self.session.state == session::State::Completed {
+            if handoff::retryable(error) { return self.store.save_session(&self.session); }
+            if self.source() || self.session.completion_confirmed { self.session.completion_confirmed = true; }
+            return self.store.transition(&mut self.session, if code == 3 { session::State::Conflict } else if code == 5 { session::State::Cancelled } else { session::State::Failed }, Some(error.to_string()));
+        }
         if self.session.state == session::State::Cancelled && code == 5 { return self.store.save_session(&self.session); }
         let next = if code == 5 { session::State::CancelRequested } else if code == 3 { session::State::Conflict }
             else if handoff::retryable(error) { self.session.next_retry_at = Some(session::now() + self.config.agent.reconnect_delay()?.as_secs()); session::State::RetryPending }
@@ -755,7 +772,7 @@ impl<'a> Engine<'a> {
             Body::Confirm { binding, source_result } => self.confirm(binding, *source_result),
             Body::Shutdown { binding } => self.shutdown_message(binding),
             Body::ShutdownResult { binding, result_code, outcome } if !self.source() && self.session.state == session::State::ShutdownRequested => self.shutdown_result(binding, *result_code, outcome.clone()),
-            Body::AbortAttempt { binding, finished } => self.abort(binding, *finished),
+            Body::AbortAttempt { binding, finished, result_code } => self.abort(binding, *finished, *result_code),
             Body::Status {} => self.info().map(|session| Body::SessionInfo { session }),
             Body::Cancel {} => {
                 self.store.cancel(&self.session.session_id)?;
@@ -824,19 +841,20 @@ fn cancel_pair<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>) -> io
     if engine.session.state != session::State::ShutdownRequested { engine.store.cancel(&engine.session.session_id)?; }
     match call(rpc, Body::Cancel {})? { Body::Cancelled {} => Ok(()), _ => Err(invalid("peer did not confirm cancellation request")) }
 }
-fn abort_pair<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>) -> io::Result<()> {
+fn abort_pair<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>, result_code: Option<u8>) -> io::Result<()> {
     let binding = engine.session.binding()?;
     if engine.source() {
-        engine.abort(&binding, false)?;
-        if !matches!(call(rpc, Body::AbortAttempt { binding: binding.clone(), finished: false })?, Body::Aborted {}) { return Err(invalid("Target rollback was not confirmed")); }
-        engine.abort(&binding, true)?;
+        engine.abort(&binding, false, result_code)?;
+        if !matches!(call(rpc, Body::AbortAttempt { binding: binding.clone(), finished: false, result_code })?, Body::Aborted {}) { return Err(invalid("Target rollback was not confirmed")); }
+        engine.abort(&binding, true, result_code)?;
     } else {
-        match call(rpc, Body::AbortAttempt { binding: binding.clone(), finished: false })? {
+        match call(rpc, Body::AbortAttempt { binding: binding.clone(), finished: false, result_code })? {
             Body::AbortReady { binding: actual } if actual == binding => {}, Body::Aborted {} => {}, _ => return Err(invalid("Source abort decision was not acknowledged")),
         }
-        engine.abort(&binding, false)?;
-        if !matches!(call(rpc, Body::AbortAttempt { binding, finished: true })?, Body::Aborted {}) { return Err(invalid("Source did not finalize abort decision")); }
+        engine.abort(&binding, false, result_code)?;
+        if !matches!(call(rpc, Body::AbortAttempt { binding, finished: true, result_code })?, Body::Aborted {}) { return Err(invalid("Source did not finalize abort decision")); }
     }
+    engine.session.completion_confirmed = true; engine.store.save_session(&engine.session)?;
     Ok(())
 }
 fn finish_shutdown<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>, binding: &session::Binding, code: u8) -> io::Result<u8> {
@@ -895,6 +913,7 @@ fn finish_pair<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>, remot
         let ack = match call(rpc, Body::Acknowledge { receipt: receipt.clone(), source_ack: None })? { Body::Ack { source_ack } => source_ack, _ => return Err(invalid("Source acknowledgement missing")) };
         engine.acknowledge_target(receipt, ack)?;
         let (code, error) = expect_confirmed(call(rpc, Body::Confirm { binding: binding.clone(), source_result: None })?, &binding)?;
+        engine.session.completion_confirmed = true;
         if code == 0 || code == 6 {
             engine.verify()?; engine.cleanup()?;
             if code == 6 { engine.session.result_code = Some(6); engine.session.shutdown_outcome = Some(error.clone().unwrap_or_else(|| "Source shutdown failed or unknown".into())); engine.session.last_error = error; }
@@ -905,15 +924,20 @@ fn finish_pair<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>, remot
 }
 fn transfer_attempt<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>, remote: protocol::SessionInfo) -> io::Result<u8> {
     use session::Decision;
+    let active = engine.active()?;
+    let local_abort = active.as_ref().filter(|active| matches!(active.decision, Decision::AbortRequested | Decision::Aborted));
+    let remote_abort = matches!(remote.decision, Some(Decision::AbortRequested | Decision::Aborted));
+    if local_abort.is_some() || remote_abort {
+        if local_abort.is_some_and(|active| remote_abort && active.abort_code != remote.abort_code) { return Err(handoff::failure(2, "peer abort outcomes differ")); }
+        let code = local_abort.map_or(remote.abort_code, |active| active.abort_code);
+        return Err(match code { Some(code @ 3..=5) => handoff::failure(code, "terminal aborted attempt; prior Target contents retained"), Some(_) => handoff::failure(2, "invalid peer abort result"), None => handoff::source_changed("previous aborted attempt requires a fresh Source snapshot") });
+    }
     if engine.session.source_ack.is_some() || remote.source_ack.is_some() || engine.session.receiver_receipt.is_some() || remote.receipt.is_some() {
         return finish_pair(engine, rpc, &remote);
     }
-    if matches!(engine.active()?.map(|active| active.decision), Some(Decision::AbortRequested | Decision::Aborted)) || matches!(remote.decision, Some(Decision::AbortRequested | Decision::Aborted)) {
-        return Err(handoff::source_changed("previous aborted attempt requires a fresh Source snapshot"));
-    }
     if engine.store.cancelled(&engine.session.session_id)? || remote.state == session::State::CancelRequested {
         cancel_pair(engine, rpc)?;
-        if engine.session.plan_id.is_some() { abort_pair(engine, rpc)?; }
+        if engine.session.plan_id.is_some() { abort_pair(engine, rpc, Some(5))?; }
         engine.session.result_code = Some(5); engine.session.completion_confirmed = true;
         engine.session.cancel_generation = engine.store.cancel_generation(&engine.session.session_id)?;
         engine.store.transition(&mut engine.session, session::State::Cancelled, Some("cancelled before transfer".into()))?;
@@ -1004,11 +1028,13 @@ pub fn execute<S: Read + Write>(config: &HandoffConfig, config_path: &Path, stor
         let opened = call(rpc, Body::OpenSession { request: request.clone() });
         let remote = match opened { Ok(Body::SessionInfo { session }) => session, Ok(_) => return Err(invalid("peer did not open the bound session")), Err(error) => { engine.fail(&error)?; return Err(error); } };
         if remote.session_id != request.session_id || remote.attempt != attempt || remote.fingerprint != engine.session.profile_fingerprint { return Err(invalid("opened session identity/attempt/fingerprint mismatch")); }
+        let remote_terminal_abort = remote.abort_code.is_some() && matches!(remote.decision, Some(session::Decision::AbortRequested | session::Decision::Aborted));
         match transfer_attempt(&mut engine, rpc, remote) {
             Ok(code) => return Ok(code),
             Err(mut error) => {
-                let committed = engine.session.source_ack.is_some() || engine.active()?.is_some_and(|active| matches!(active.decision, session::Decision::Acknowledged | session::Decision::Committed));
-                if !committed && handoff::error_code(&error) == 4 && !handoff::retryable(&error) {
+                let active = engine.active()?;
+                let committed = engine.session.source_ack.is_some() || active.as_ref().is_some_and(|active| matches!(active.decision, session::Decision::Acknowledged | session::Decision::Committed));
+                if !committed && !remote_terminal_abort && active.as_ref().is_none_or(|active| active.abort_code.is_none()) && handoff::error_code(&error) == 4 && !handoff::retryable(&error) {
                     let verification = if engine.source() { engine.verify().map(|_| ()) } else { call(rpc, Body::Verify {}).map(|_| ()) };
                     if let Err(snapshot) = verification {
                         if handoff::error_code(&snapshot) == 5 || handoff::error_code(&snapshot) == 4 && handoff::retryable(&snapshot) { error = snapshot; }
@@ -1017,7 +1043,7 @@ pub fn execute<S: Read + Write>(config: &HandoffConfig, config_path: &Path, stor
                 let code = handoff::error_code(&error);
                 if !committed && engine.session.plan_id.is_some() && engine.active()?.is_some() && matches!(code, 3 | 4 | 5) {
                     if code == 5 { cancel_pair(&mut engine, rpc)?; }
-                    if let Err(rollback) = abort_pair(&mut engine, rpc) { engine.fail(&rollback)?; return Err(rollback); }
+                    if let Err(rollback) = abort_pair(&mut engine, rpc, (!handoff::retryable(&error)).then_some(code)) { engine.fail(&rollback)?; return Err(rollback); }
                     if code == 4 && handoff::retryable(&error) {
                         drop(engine); attempt = attempt.checked_add(1).ok_or_else(|| invalid("attempt exhausted"))?;
                         continue;
@@ -1076,7 +1102,7 @@ fn pending(store: &Store, request: &session::Request) -> io::Result<bool> {
     if !session.completion_confirmed {
         if let Some(fingerprint) = &session.profile_fingerprint {
             let record = store.profile(&handoff::baseline_key(&session.source, &session.target, fingerprint)?)?;
-            if record.active_commit.is_some_and(|active| active.binding.session_id == session.session_id && active.binding.attempt == session.attempt && (active.receipt.is_some() || active.source_ack.is_some() || active.decision == session::Decision::AbortRequested)) { return Ok(true); }
+            if record.active_commit.is_some_and(|active| active.binding.session_id == session.session_id && active.binding.attempt == session.attempt && (active.receipt.is_some() || active.source_ack.is_some() || matches!(active.decision, session::Decision::AbortRequested | session::Decision::Aborted))) { return Ok(true); }
         }
     }
     Ok(!session.state.terminal())
@@ -1131,7 +1157,7 @@ pub fn run(config: &HandoffConfig, config_path: &Path) -> io::Result<()> {
                     Body::Hello { hello } => validate_hello(config, config_path, peer, hello)?,
                     _ => return Err(invalid("peer did not return Hello")),
                 };
-                store.peer(peer, None)?;
+                store.peer(peer, None, Some(&negotiated.peer.os))?;
                 if requests.is_empty() {
                     match call(&mut rpc, Body::Poll {})? { Body::Pending { requests: pending } => requests = pending, _ => return Err(invalid("peer Poll response invalid")) }
                 }
@@ -1149,7 +1175,7 @@ pub fn run(config: &HandoffConfig, config_path: &Path) -> io::Result<()> {
                 Ok(())
             })();
             if let Err(error) = result {
-                store.peer(peer, Some(error.to_string()))?;
+                store.peer(peer, Some(error.to_string()), None)?;
                 if handoff::error_code(&error) == 2 { blocked.insert(peer.clone(), error.to_string()); }
                 for request in requests {
                     let mut saved = match store.session(&request.session_id)? { Some(saved) => saved, None => session::Session::new(&request)? };
@@ -1208,6 +1234,7 @@ pub fn submit(config: &HandoffConfig, config_path: &Path, profile_name: &str, se
     }
 }
 fn print_result(session: &session::Session, json: bool) -> io::Result<()> {
+    eprintln!("{}: {}", session.session_id, handoff::UNSUPPORTED_ATTRIBUTES);
     if json { println!("{}", serde_json::to_string(&session.result()).map_err(io::Error::other)?); }
     else { println!("{} {} {}→{} bytes={} changed={} deleted={} conflicts={} error={:?} shutdown={:?}", session.session_id, session.state.label(), session.source, session.target, session.bytes, session.changed, session.deleted, session.conflicts, session.last_error, session.shutdown_outcome); }
     Ok(())
@@ -1376,12 +1403,40 @@ remote_path = "./{peer}"
             } else {
                 assert!(engine.write_chunk("work", "file", 0, b"new").unwrap()); engine.apply(0).unwrap();
                 assert_eq!(fs::read(fixture.0.join("b/file")).unwrap(), b"new");
-                let binding = engine.session.binding().unwrap(); engine.abort(&binding, false).unwrap();
+                let binding = engine.session.binding().unwrap(); engine.abort(&binding, false, Some(4)).unwrap();
                 assert_eq!(store.profile(&engine.key).unwrap().active_commit.unwrap().decision, session::Decision::Aborted);
             }
             assert_eq!(fs::read(fixture.0.join("b/file")).unwrap(), b"old");
             assert_ne!(store.session(&engine.session.session_id).unwrap().unwrap().state, session::State::Completed);
         }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn interrupted_directory_republication_restores_identity_and_preserves_concurrent_child() {
+        let fixture = Fixture::new(); fs::create_dir(fixture.0.join("a")).unwrap(); fs::create_dir(fixture.0.join("b")).unwrap();
+        fs::create_dir(fixture.0.join("a/new")).unwrap();
+        let (a, _) = fixture.config("a", "b", true); let (b, bp) = fixture.config("b", "a", false);
+        let store = Store::open(&b.agent.state_dir).unwrap(); let (_agent, _) = start_agent(&store, "b").unwrap();
+        let negotiated = validate_hello(&b, &bp, "a", hello(&a, "b").unwrap()).unwrap();
+        let source = handoff::scan_profile(&a.profiles["dev"], true, false).unwrap().manifest;
+        let target = handoff::scan_profile(&b.profiles["dev"], false, false).unwrap().manifest;
+        let approval = handoff::approval_digest("a", "b", &negotiated.fingerprints["dev"], &source, &target).unwrap();
+        let request = request(&store, false, Some(approval.clone()));
+        let mut engine = Engine::open(&b, &bp, &store, "a", request.clone(), 1, &negotiated).unwrap(); engine.scan_begin(None).unwrap();
+        let source_id = store.put_immutable("manifests", &source).unwrap(); let target_id = store.put_immutable("manifests", &target).unwrap();
+        engine.prepare(&source_id, &target_id, None, Some(approval.clone())).unwrap(); engine.apply(0).unwrap();
+        let plan: handoff::Plan = store.immutable("plans", engine.session.plan_id.as_deref().unwrap()).unwrap(); assert_eq!(plan.operations.len(), 1);
+        let mut progress = store.progress(&engine.session, 0, &plan.operations[0]).unwrap().unwrap();
+        progress.applied = false; store.save_progress(&engine.session, &progress, &plan.operations[0]).unwrap();
+        let root = storage::open_directory(&fixture.0.join("b")).unwrap();
+        let recovery_path = fixture.0.join("b/.filedrust-handoff").join(&engine.session.session_id).join("1/staging");
+        let staging = storage::open_directory(&recovery_path).unwrap();
+        storage::publish_new_entry(&root, OsStr::new("new"), &staging, OsStr::new("recovery-0")).unwrap();
+        fs::write(recovery_path.join("recovery-0/user"), b"concurrent data").unwrap(); drop(staging); drop(root); drop(engine);
+        let mut recovered = Engine::open(&b, &bp, &store, "a", request, 1, &negotiated).unwrap(); recovered.scan_begin(None).unwrap();
+        assert_eq!(fs::read(fixture.0.join("b/new/user")).unwrap(), b"concurrent data");
+        assert_eq!(handoff::error_code(&recovered.prepare(&source_id, &target_id, None, Some(approval)).unwrap_err()), 3);
+        assert!(store.profile(&recovered.key).unwrap().baseline.is_none()); assert!(!recovery_path.join("recovery-0").exists());
     }
     #[test]
     fn scheduled_request_is_durable_waiting_and_clock_jump_cannot_extend_retry_interval() {

@@ -48,6 +48,7 @@ host = "pc-b.example.net"      # host/user/ssh_key required only for connect=tru
 port = 22
 user = "alice"
 ssh_key = "~/.ssh/filedrust_pc_b" # Dedicated unencrypted key, not a general unrestricted shell key.
+# A portable dedicated key: ssh-keygen -t rsa -b 3072 -m PEM -N "" -f ~/.ssh/filedrust_pc_b
 known_hosts = "~/.ssh/known_hosts"
 # The listener uses the system OpenSSH server and a dedicated server-owned forced command:
 # restrict,command="<absolute fileDRust> --config <absolute config> agent serve --peer pc-a" <public key>

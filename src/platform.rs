@@ -142,6 +142,7 @@ mod private_windows {
     use windows_sys::Win32::Security::Authorization::*;
     use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
     fn wide(value: &OsStr) -> Vec<u16> { value.encode_wide().chain(Some(0)).collect() }

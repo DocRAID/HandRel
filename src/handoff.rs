@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_normalization::UnicodeNormalization;
 
-pub const UNSUPPORTED_ATTRIBUTES: &str = "UID/GID, ACL and xattr are not transferred; POSIX modes only when both peers support them";
+pub const UNSUPPORTED_ATTRIBUTES: &str = "UID/GID, ACL, xattr, Windows attributes/ADS and hardlink relationships are not transferred; POSIX modes only when both peers support them";
 static PROBE_ID: AtomicU64 = AtomicU64::new(0);
 pub const INTERNAL: &str = ".filedrust-handoff";
 const INIT_PREFIX: &str = ".filedrust-handoff-new-";
@@ -124,7 +124,7 @@ pub fn scan_profile_with_internal(
             Ok(root) => {
                 let filesystem = crate::platform::filesystem_id(&*root)?;
                 let mut authorized = |directory: &Dir, name: &OsStr| internal(&mapping.id, directory, name);
-                scan_directory(&root, Path::new(""), "", &excludes, unix_mode, &mut entries, &mut native, filesystem, &mut authorized)?;
+                scan_directory(&root, Path::new(""), "", &excludes, unix_mode, source, &mut entries, &mut native, filesystem, &mut authorized)?;
             }
             Err(err) if !source && err.kind() == io::ErrorKind::NotFound => {
                 existing_parent(&mapping.local_path)?;
@@ -140,7 +140,7 @@ pub fn scan_profile_with_internal(
 
 fn scan_directory(
     directory: &Dir, native_parent: &Path, wire_parent: &str, excludes: &GlobSet,
-    modes: bool, entries: &mut BTreeMap<String, Entry>, native: &mut BTreeMap<String, PathBuf>,
+    modes: bool, source: bool, entries: &mut BTreeMap<String, Entry>, native: &mut BTreeMap<String, PathBuf>,
     filesystem: u64, internal: &mut impl FnMut(&Dir, &OsStr) -> io::Result<bool>,
 ) -> io::Result<()> {
     for item in directory.entries()? {
@@ -192,7 +192,7 @@ fn scan_directory(
             let entry = Entry { kind: EntryKind::Directory, size: 0, sha256: None, unix_mode: mode };
             entries.insert(path.clone(), entry);
             native.insert(path.clone(), relative.clone());
-            scan_directory(&child, &relative, &path, excludes, modes, entries, native, filesystem, internal)?;
+            scan_directory(&child, &relative, &path, excludes, modes, source, entries, native, filesystem, internal)?;
             continue;
         } else {
             let mut options = OpenOptions::new();
@@ -206,7 +206,8 @@ fn scan_directory(
             let hash = crate::util::hash_reader(&mut reader)?;
             let after = reader.get_ref().metadata()?;
             if before.len() != after.len() || before.modified()? != after.modified()? {
-                return Err(invalid(format!("file changed during scan: {path}")));
+                let message = format!("file changed during scan: {path}");
+                return Err(if source { source_changed(message) } else { failure(3, message) });
             }
             Entry { kind: EntryKind::File, size: after.len(), sha256: Some(hash), unix_mode: mode }
         };
@@ -495,11 +496,42 @@ pub struct TargetTransaction {
     roots: BTreeMap<String, PathBuf>, owners: BTreeMap<String, Owner>, modes: bool,
     files: BTreeMap<String, BTreeMap<String, usize>>, staged: BTreeSet<usize>,
     writer: Option<(usize, cap_std::fs::File)>,
-    required_files: usize, next_operation: usize,
+    required_files: usize, next_operation: usize, verified_bytes: u64,
+}
+#[cfg(windows)]
+pub fn restore_windows_directories(config: &crate::configure::HandoffConfig, config_path: &Path, store: &crate::session::Store, session: &crate::session::Session) -> io::Result<()> {
+    let Some(plan_id) = &session.plan_id else { return Ok(()); };
+    let plan: Plan = store.immutable("plans", plan_id)?; let binding = session.binding()?; let config_id = digest(&config_path)?;
+    if &digest(&plan)? != plan_id { return Err(invalid("directory recovery plan digest mismatch")); }
+    for (index, operation) in plan.operations.iter().enumerate() {
+        if operation.new.as_ref().is_none_or(|entry| entry.kind != EntryKind::Directory) { continue; }
+        let Some(progress) = store.progress(session, index, operation)? else { continue; };
+        if progress.applied { continue; }
+        if session.source_ack.is_some() { return Err(invalid("acknowledged session has an incomplete directory journal")); }
+        let mapping = config.profiles[&session.profile].paths.iter().find(|mapping| mapping.id == operation.mapping).ok_or_else(|| invalid("unknown recovery mapping"))?;
+        let owner = Owner { schema_version: 1, device: config.device.name.clone(), root: mapping.local_path.clone(), config_id: config_id.clone(), state_dir: config.agent.state_dir.clone(), creator: binding.clone(), profile: session.profile.clone(), plan_id: plan_id.clone() };
+        let attempt = owned_attempt(&mapping.local_path, &owner)?;
+        let staging = storage::open_dir_nofollow(&attempt, OsStr::new("staging"))?; let recovery = format!("recovery-{index}");
+        let Some(entry) = entry_at(&staging, OsStr::new(&recovery), false)? else { continue; };
+        if entry.kind != EntryKind::Directory { return Err(failure(3, "directory recovery artifact has another type")); }
+        let root = storage::open_directory(&mapping.local_path)?; let (parent, name) = native_parent(&root, &progress.native_path)?;
+        // Restore the whole identity before scanning; an interrupted move may include a concurrent user's child.
+        storage::publish_new_entry(&staging, OsStr::new(&recovery), &parent, &name)
+            .map_err(|error| failure(3, format!("directory recovery preserved both entries at {}: {error}", mapping.local_path.join(INTERNAL).join(&session.session_id).join(session.attempt.to_string()).display())))?;
+    }
+    Ok(())
+}
+fn owned_attempt(root: &Path, owner: &Owner) -> io::Result<storage::Directory> {
+    let path = root.join(INTERNAL).join(&owner.creator.session_id).join(owner.creator.attempt.to_string());
+    let parent = storage::open_directory(path.parent().unwrap())?;
+    if read_owner(&parent, path.file_name().unwrap())? != *owner { return Err(invalid("attempt owner changed")); }
+    crate::platform::validate_private_path(&path, true)?;
+    storage::open_directory(&path)
 }
 impl TargetTransaction {
     pub fn recover(config: &crate::configure::HandoffConfig, config_path: &Path, session: &crate::session::Session, plan: Plan, scan: Scan, modes: bool) -> io::Result<Self> {
         let profile = config.profiles.get(&session.profile).ok_or_else(|| invalid("unknown session profile"))?;
+        if session.plan_id.as_ref() != Some(&digest(&plan)?) { return Err(invalid("Target plan digest differs from the bound session")); }
         let mut owners = BTreeMap::new(); let mut roots = BTreeMap::new(); let mut files: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
         let binding = session.binding()?; let config_id = digest(&config_path)?;
         for mapping in &profile.paths {
@@ -511,7 +543,7 @@ impl TargetTransaction {
             if needs_file_data(operation) { files.entry(operation.mapping.clone()).or_default().insert(operation.path.clone(), index); }
         }
         let required_files = files.values().map(BTreeMap::len).sum();
-        Ok(Self { plan, scan, roots, owners, modes, files, staged: BTreeSet::new(), writer: None, required_files, next_operation: 0 })
+        Ok(Self { plan, scan, roots, owners, modes, files, staged: BTreeSet::new(), writer: None, required_files, next_operation: 0, verified_bytes: 0 })
     }
     pub fn prepare(&mut self, config: &crate::configure::HandoffConfig, store: &crate::session::Store, session: &crate::session::Session, original_target: &Manifest) -> io::Result<()> {
         if !self.plan.conflicts.is_empty() { return Err(failure(3, "conflicted plan cannot be applied")); }
@@ -523,7 +555,10 @@ impl TargetTransaction {
         }
         for (index, operation) in self.plan.operations.iter().enumerate() {
             if !needs_file_data(operation) { continue; }
-            if index < self.next_operation { self.staged.insert(index); continue; }
+            if index < self.next_operation {
+                if self.staged.insert(index) { self.verified_bytes = self.verified_bytes.checked_add(operation.new.as_ref().unwrap().size).ok_or_else(|| invalid("verified byte count overflow"))?; }
+                continue;
+            }
             let directory = self.private_dir(&operation.mapping, "staging")?;
             let name = index.to_string();
             if let Some(entry) = entry_at(&directory, OsStr::new(&name), false)? {
@@ -533,7 +568,7 @@ impl TargetTransaction {
                     #[cfg(windows)] options.write(true);
                     let file = storage::open_file_nofollow(&directory, OsStr::new(&name), &options)?;
                     set_mode(&file, expected.unix_mode)?;
-                    self.staged.insert(index);
+                    if self.staged.insert(index) { self.verified_bytes = self.verified_bytes.checked_add(expected.size).ok_or_else(|| invalid("verified byte count overflow"))?; }
                 }
                 else if entry.size >= expected.size { return Err(failure(4, "staged temporary file failed actual size/SHA-256 verification")); }
             }
@@ -544,7 +579,7 @@ impl TargetTransaction {
         self.files.get(mapping).and_then(|files| files.get(path)).is_some_and(|index| self.staged.contains(index))
     }
     pub fn verified_bytes(&self) -> u64 {
-        self.staged.iter().map(|index| self.plan.operations[*index].new.as_ref().unwrap().size).sum()
+        self.verified_bytes
     }
     fn ensure_base(&self, config: &crate::configure::HandoffConfig, store: &crate::session::Store, mapping: &str) -> io::Result<()> {
         let root_path = &self.roots[mapping]; let root = storage::open_directory(root_path)?;
@@ -596,11 +631,9 @@ impl TargetTransaction {
         Ok(())
     }
     fn private_dir(&self, mapping: &str, kind: &str) -> io::Result<storage::Directory> {
-        let path = self.attempt_path(mapping);
-        let parent = storage::open_directory(path.parent().unwrap())?;
-        if read_owner(&parent, path.file_name().unwrap())? != self.owners[mapping] { return Err(invalid("attempt owner changed")); }
-        crate::platform::validate_private_path(&path.join(kind), true)?;
-        storage::open_directory(&path.join(kind))
+        let attempt = owned_attempt(&self.roots[mapping], &self.owners[mapping])?;
+        crate::platform::validate_private_path(&self.attempt_path(mapping).join(kind), true)?;
+        let directory = storage::open_directory(&self.attempt_path(mapping).join(kind))?; drop(attempt); Ok(directory)
     }
     fn relative(&self, mapping: &str, path: &str) -> PathBuf {
         let mut relative = PathBuf::new(); let mut prefix = String::new();
@@ -626,7 +659,7 @@ impl TargetTransaction {
         let mut expected = original.clone(); let mut pending = false;
         for index in 0..self.plan.operations.len() {
             let operation = &self.plan.operations[index];
-            if let Some(mut progress) = store.progress(session, index)? {
+            if let Some(mut progress) = store.progress(session, index, operation)? {
                 if pending { return Err(invalid("non-contiguous application journal")); }
                 if !progress.applied {
                     let current = self.current(&operation.mapping, &progress.native_path)?;
@@ -643,7 +676,7 @@ impl TargetTransaction {
                         }
                         #[cfg(windows)]
                         self.republish_recovered(&progress)?;
-                        progress.applied = true; store.save_progress(session, &progress)?;
+                        progress.applied = true; store.save_progress(session, &progress, operation)?;
                     } else if current != operation.expected_old {
                         return Err(failure(3, format!("Target changed outside the journal; originals preserved in {}", self.attempt_path(&operation.mapping).join("quarantine").display())));
                     }
@@ -672,6 +705,10 @@ impl TargetTransaction {
                 use std::io::{Seek, SeekFrom};
                 let mut read = OpenOptions::new(); read.read(true); let mut source = storage::open_file_nofollow(&parent, &name, &read)?;
                 let mut write = OpenOptions::new(); write.read(true).write(true).create_new(true);
+                if let Some(existing) = entry_at(&staging, OsStr::new(&recovery), false)? {
+                    if existing.kind != EntryKind::File { return Err(failure(3, "recovered file artifact has another type")); }
+                    staging.remove_file(&recovery)?;
+                }
                 let mut copy = storage::open_file_nofollow(&staging, OsStr::new(&recovery), &write)?;
                 io::copy(&mut source, &mut copy)?;
                 copy.seek(SeekFrom::Start(0))?;
@@ -715,7 +752,8 @@ impl TargetTransaction {
         file.seek(SeekFrom::Start(0))?;
         if crate::util::hash_reader(file)? != *expected.sha256.as_ref().unwrap() { return Err(failure(4, "staged file SHA-256 mismatch")); }
         set_mode(file, expected.unix_mode)?;
-        self.writer.take(); self.staged.insert(index); Ok(true)
+        self.writer.take(); self.staged.insert(index);
+        self.verified_bytes = self.verified_bytes.checked_add(expected.size).ok_or_else(|| invalid("verified byte count overflow"))?; Ok(true)
     }
     fn preserve_file(&self, operation: &Operation, relative: &Path, name: &str) -> io::Result<()> {
         let root = storage::open_directory(&self.roots[&operation.mapping])?; let (parent, source_name) = native_parent(&root, relative)?;
@@ -749,7 +787,7 @@ impl TargetTransaction {
         let quarantine_name = if operation.expected_old.is_some() && !(operation.kind == OperationKind::CreateDir || same_contents(operation.expected_old.as_ref(), operation.new.as_ref())) { Some(index.to_string()) } else { None };
         let mut progress = crate::session::Progress { schema_version: 1, session_id: session.session_id.clone(), attempt: session.attempt, index,
             plan_id: session.plan_id.clone().ok_or_else(|| invalid("missing plan ID"))?, operation: operation.clone(), quarantine: quarantine_name.clone(), applied: false, native_path: relative.clone() };
-        store.save_progress(session, &progress)?;
+        store.save_progress(session, &progress, &operation)?;
         let root = storage::open_directory(&self.roots[&operation.mapping])?; let (parent, name) = native_parent(&root, &relative)?;
         if operation.kind == OperationKind::PutFile && operation.expected_old.is_some() && needs_file_data(&operation) { self.preserve_file(&operation, &relative, quarantine_name.as_ref().unwrap())?; }
         if store.cancelled(&session.session_id)? { return Err(failure(5, "session cancelled before replacement")); }
@@ -779,7 +817,7 @@ impl TargetTransaction {
                 storage::publish_new_entry(&parent, &name, &quarantine, OsStr::new(quarantine_name.as_ref().unwrap())).map_err(io::Error::from)?;
             }
         }
-        progress.applied = true; store.save_progress(session, &progress)?;
+        progress.applied = true; store.save_progress(session, &progress, &operation)?;
         self.next_operation = index + 1;
         if let Some(entry) = &operation.new {
             self.scan.manifest.entry(operation.mapping.clone()).or_default().insert(operation.path.clone(), entry.clone());
@@ -792,7 +830,7 @@ impl TargetTransaction {
     }
     pub fn verify(&self, config: &crate::configure::HandoffConfig, config_path: &Path, store: &crate::session::Store, session: &crate::session::Session) -> io::Result<()> {
         if self.writer.is_some() { return Err(failure(4, "a staged writer remains open")); }
-        for index in 0..self.plan.operations.len() { if !store.progress(session, index)?.is_some_and(|progress| progress.applied) { return Err(failure(4, "unfinished application operation")); } }
+        for (index, operation) in self.plan.operations.iter().enumerate() { if !store.progress(session, index, operation)?.is_some_and(|progress| progress.applied) { return Err(failure(4, "unfinished application operation")); } }
         for root in self.roots.values() { storage::open_directory(root)?; }
         let current = scan_owned(config, config_path, store, &session.profile, false, self.modes)?;
         if current.manifest != self.plan.expected_manifest { return Err(failure(4, "full Target manifest differs from the agreed Source snapshot")); }
@@ -817,7 +855,7 @@ impl TargetTransaction {
     pub fn rollback(&mut self, store: &crate::session::Store, session: &crate::session::Session) -> io::Result<()> {
         self.writer.take();
         for index in (0..self.plan.operations.len()).rev() {
-            let Some(progress) = store.progress(session, index)? else { continue; };
+            let Some(progress) = store.progress(session, index, &self.plan.operations[index])? else { continue; };
             let operation = &progress.operation;
             let current = self.current(&operation.mapping, &progress.native_path)?;
             if current == operation.expected_old { continue; }
@@ -841,17 +879,36 @@ impl TargetTransaction {
         }
         Ok(())
     }
-    pub fn cleanup(&mut self) -> io::Result<()> {
+    pub fn cleanup(&mut self, store: &crate::session::Store, session: &crate::session::Session) -> io::Result<()> {
         self.writer.take();
         for mapping in self.roots.keys() {
-            let path = self.attempt_path(mapping); let parent = match storage::open_directory(path.parent().unwrap()) { Ok(parent) => parent, Err(error) if error.kind() == io::ErrorKind::NotFound => continue, Err(error) => return Err(error) };
-            match read_owner(&parent, path.file_name().unwrap()) {
-                Ok(owner) if owner == self.owners[mapping] => parent.remove_dir_all(path.file_name().unwrap())?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                _ => return Err(invalid("cleanup refused: attempt ownership/binding changed")),
+            let path = self.attempt_path(mapping);
+            let attempt = match owned_attempt(&self.roots[mapping], &self.owners[mapping]) { Ok(attempt) => attempt, Err(error) if error.kind() == io::ErrorKind::NotFound => continue, Err(error) => return Err(error) };
+            let conflict = || failure(3, format!("cleanup preserved unexpected/changed data at {}", path.display()));
+            for entry in attempt.entries()? { if !matches!(entry?.file_name().to_str(), Some(OWNER | "staging" | "quarantine")) { return Err(conflict()); } }
+            let mut originals = Vec::new();
+            for kind in ["staging", "quarantine"] {
+                let directory = match storage::open_dir_nofollow(&attempt, OsStr::new(kind)) { Ok(directory) => directory, Err(error) if error.kind() == io::ErrorKind::NotFound => continue, Err(error) => return Err(error) };
+                for entry in directory.entries()? {
+                    let name = entry?.file_name(); let text = name.to_str().ok_or_else(conflict)?;
+                    if kind == "staging" { return Err(conflict()); }
+                    let index: usize = text.parse().map_err(|_| conflict())?;
+                    let operation = self.plan.operations.get(index).filter(|operation| operation.mapping == *mapping).ok_or_else(conflict)?;
+                    let progress = store.progress(session, index, operation)?.ok_or_else(conflict)?;
+                    if progress.quarantine.as_deref() != Some(text) || entry_at(&directory, &name, self.modes)? != operation.expected_old { return Err(conflict()); }
+                    let directory_entry = operation.expected_old.as_ref().is_some_and(|entry| entry.kind == EntryKind::Directory);
+                    if directory_entry && storage::open_dir_nofollow(&directory, &name)?.entries()?.next().is_some() { return Err(conflict()); }
+                    originals.push((name, directory_entry));
+                }
             }
-            #[cfg(not(windows))]
-            crate::platform::sync_directory_handle(&*parent)?;
+            if !originals.is_empty() {
+                let quarantine = storage::open_dir_nofollow(&attempt, OsStr::new("quarantine"))?;
+                for (name, directory) in originals { if directory { quarantine.remove_dir(&name).map_err(|_| conflict())?; } else { quarantine.remove_file(&name)?; } }
+            }
+            for kind in ["staging", "quarantine"] { match attempt.remove_dir(kind) { Ok(()) => {}, Err(error) if error.kind() == io::ErrorKind::NotFound => {}, Err(_) => return Err(conflict()) } }
+            attempt.remove_file(OWNER)?; drop(attempt);
+            let parent = storage::open_directory(path.parent().unwrap())?; parent.remove_dir(path.file_name().unwrap())?;
+            #[cfg(not(windows))] crate::platform::sync_directory_handle(&*parent)?;
         }
         Ok(())
     }

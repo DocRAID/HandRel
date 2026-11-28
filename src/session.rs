@@ -46,7 +46,7 @@ impl State {
             (ReceiverCommitted, Acknowledged | Completed | RetryPending | Failed | Conflict | CancelRequested | Cancelled) => true,
             (Acknowledged, Completed | RetryPending | Failed | Cancelled) => true,
             (CancelRequested, Cancelled | Conflict | Failed | Completed) => true,
-            (Completed, ShutdownRequested | Failed | Cancelled) => true,
+            (Completed, ShutdownRequested | Conflict | Failed | Cancelled) => true,
             (Failed | Conflict | NeedsApproval, CancelRequested | Cancelled) => true,
             (NeedsApproval, Conflict | Failed) => true,
             _ => false,
@@ -215,7 +215,7 @@ pub enum Decision { Prepared, Acknowledged, Committed, AbortRequested, Aborted }
 pub struct BaselinePointer { pub session_id: String, pub manifest_id: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ActiveCommit { pub binding: Binding, pub decision: Decision, pub receipt: Option<Receipt>, pub source_ack: Option<Ack> }
+pub struct ActiveCommit { pub binding: Binding, pub decision: Decision, pub receipt: Option<Receipt>, pub source_ack: Option<Ack>, pub abort_code: Option<u8> }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileRecord { pub schema_version: u32, pub baseline: Option<BaselinePointer>, pub active_commit: Option<ActiveCommit> }
@@ -228,6 +228,9 @@ impl ProfileRecord {
         }
         if let Some(active) = &self.active_commit {
             active.binding.validate()?;
+            if active.abort_code.is_some_and(|code| !matches!(code, 3..=5) || !matches!(active.decision, Decision::AbortRequested | Decision::Aborted)) {
+                return Err(invalid("invalid terminal abort result"));
+            }
             if active.receipt.as_ref().is_some_and(|receipt| receipt.binding != active.binding)
                 || active.source_ack.as_ref().is_some_and(|ack| ack.binding != active.binding)
                 || (matches!(active.decision, Decision::Acknowledged | Decision::Committed) && (active.receipt.is_none() || active.source_ack.is_none())) {
@@ -247,7 +250,7 @@ pub struct Progress {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PeerStatus { pub schema_version: u32, pub last_seen: Option<u64>, pub last_error: Option<String> }
+pub struct PeerStatus { pub schema_version: u32, pub last_seen: Option<u64>, pub last_error: Option<String>, pub os: Option<String> }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CancelMarker {
@@ -489,20 +492,22 @@ impl Store {
         }
         self.write("baselines", key, record)
     }
-    pub fn peer(&self, peer: &str, error: Option<String>) -> io::Result<()> {
+    pub fn peer(&self, peer: &str, error: Option<String>, os: Option<&str>) -> io::Result<()> {
         if !valid_id(peer) { return Err(invalid("invalid peer ID")); }
+        if os.is_some_and(|os| !matches!(os, "linux" | "windows" | "macos")) { return Err(invalid("unsupported peer OS")); }
         let key = digest(&peer)?;
         let _lock = self.lock(&digest(&("peer", peer))?)?; self.cleanup_temporary("peers", &key)?;
         let previous: Option<PeerStatus> = self.read("peers", &key)?;
         if previous.as_ref().is_some_and(|old| old.schema_version != VERSION) { return Err(invalid("unknown peer status version")); }
-        self.write("peers", &key, &PeerStatus { schema_version: VERSION,
-            last_seen: if error.is_none() { Some(now()) } else { previous.and_then(|old| old.last_seen) }, last_error: error })
+        let last_seen = if error.is_none() { Some(now()) } else { previous.as_ref().and_then(|old| old.last_seen) };
+        let os = os.map(str::to_owned).or_else(|| previous.and_then(|old| old.os));
+        self.write("peers", &key, &PeerStatus { schema_version: VERSION, last_seen, last_error: error, os })
     }
     pub fn peer_status(&self, peers: impl Iterator<Item = String>) -> io::Result<BTreeMap<String, PeerStatus>> {
         let mut result = BTreeMap::new();
         for peer in peers {
             if let Some(status) = self.read::<PeerStatus>("peers", &digest(&peer)?)? {
-                if status.schema_version != VERSION { return Err(invalid("unknown peer status version")); }
+                if status.schema_version != VERSION || status.os.as_deref().is_some_and(|os| !matches!(os, "linux" | "windows" | "macos")) { return Err(invalid("unknown peer status version/OS")); }
                 result.insert(peer, status);
             }
         }
@@ -518,13 +523,12 @@ impl Store {
         }
         Ok(attempt.join(format!("{index}.json")))
     }
-    fn validate_progress(&self, session: &Session, progress: &Progress) -> io::Result<()> {
+    fn validate_progress(&self, session: &Session, progress: &Progress, expected: &Operation) -> io::Result<()> {
         if progress.schema_version != VERSION || progress.session_id != session.session_id || progress.attempt != session.attempt
             || session.plan_id.as_ref() != Some(&progress.plan_id) {
             return Err(invalid("progress belongs to another session/attempt/plan"));
         }
-        let plan: Plan = self.immutable("plans", &progress.plan_id)?;
-        if plan.operations.get(progress.index) != Some(&progress.operation) {
+        if &progress.operation != expected {
             return Err(invalid("progress operation differs from immutable plan"));
         }
         let normalized = progress.native_path.components().map(|component| match component {
@@ -535,13 +539,14 @@ impl Store {
         if let Some(name) = &progress.quarantine { storage::validate_component(std::ffi::OsStr::new(name))?; }
         Ok(())
     }
-    pub fn save_progress(&self, session: &Session, progress: &Progress) -> io::Result<()> {
-        self.validate_progress(session, progress)?;
+    // The transaction supplies an operation from its once-digest-verified Plan, not a whole-Plan reload per record.
+    pub fn save_progress(&self, session: &Session, progress: &Progress, expected: &Operation) -> io::Result<()> {
+        self.validate_progress(session, progress, expected)?;
         let path = self.progress_path(session, progress.index, true)?;
         Self::cleanup_file(&path.with_extension("tmp"))?;
         storage::write_json(&path, progress).map_err(Into::into)
     }
-    pub fn progress(&self, session: &Session, index: usize) -> io::Result<Option<Progress>> {
+    pub fn progress(&self, session: &Session, index: usize, expected: &Operation) -> io::Result<Option<Progress>> {
         let path = self.progress_path(session, index, false)?;
         match platform::validate_private_path(&path, false) {
             Ok(()) => {}
@@ -550,7 +555,7 @@ impl Store {
         }
         let progress: Progress = serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)?;
         if progress.index != index { return Err(invalid("progress filename/index mismatch")); }
-        self.validate_progress(session, &progress)?;
+        self.validate_progress(session, &progress, expected)?;
         Ok(Some(progress))
     }
     /// Caller holds the matching profile/session lock; immutable objects use their own lock.
@@ -622,7 +627,7 @@ mod tests {
         let mut session = Session::new(&request).unwrap(); session.profile_fingerprint = Some("1".repeat(64)); session.source_manifest_id = Some(manifest_id.clone());
         let binding = session.binding().unwrap(); let key = "2".repeat(64);
         let mut record = ProfileRecord { active_commit: Some(ActiveCommit { binding: binding.clone(), decision: Decision::Prepared,
-            receipt: Some(Receipt { binding: binding.clone(), committed_at: now() }), source_ack: None }), ..Default::default() };
+            receipt: Some(Receipt { binding: binding.clone(), committed_at: now() }), source_ack: None, abort_code: None }), ..Default::default() };
         store.save_profile(&key, &record).unwrap();
         record.active_commit.as_mut().unwrap().decision = Decision::AbortRequested; store.save_profile(&key, &record).unwrap();
         record.active_commit.as_mut().unwrap().decision = Decision::Acknowledged;
@@ -641,11 +646,11 @@ mod tests {
         let plan = Plan { operations: vec![operation.clone()], conflicts: Vec::new(), expected_manifest: BTreeMap::new(), approval_digest: "0".repeat(64) };
         let plan_id = store.put_immutable("plans", &plan).unwrap(); session.plan_id = Some(plan_id.clone());
         let mut progress = Progress { schema_version: 1, session_id: session.session_id.clone(), attempt: 1, index: 0, plan_id, operation, quarantine: None, applied: false, native_path: "empty".into() };
-        store.save_progress(&session, &progress).unwrap();
-        assert!(!fixture.store().progress(&session, 0).unwrap().unwrap().applied);
-        progress.attempt = 2; assert!(store.save_progress(&session, &progress).is_err());
-        progress.attempt = 1; progress.operation.path = "different".into(); assert!(store.save_progress(&session, &progress).is_err());
-        assert_eq!(store.progress(&session, 0).unwrap().unwrap().operation.path, "empty");
+        store.save_progress(&session, &progress, &plan.operations[0]).unwrap();
+        assert!(!fixture.store().progress(&session, 0, &plan.operations[0]).unwrap().unwrap().applied);
+        progress.attempt = 2; assert!(store.save_progress(&session, &progress, &plan.operations[0]).is_err());
+        progress.attempt = 1; progress.operation.path = "different".into(); assert!(store.save_progress(&session, &progress, &plan.operations[0]).is_err());
+        assert_eq!(store.progress(&session, 0, &plan.operations[0]).unwrap().unwrap().operation.path, "empty");
     }
     #[cfg(unix)]
     #[test]

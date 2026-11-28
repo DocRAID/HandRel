@@ -103,9 +103,11 @@ fileDRust --config pc-a.toml agent install   # 현재 사용자 로그인 후 �
 fileDRust --config pc-a.toml agent uninstall
 ```
 
-첫 인계는 snapshot digest 승인이 필요합니다. 독립적인 Target 변경·출처 불명 파일은 덮거나 삭제하지 않습니다. Git 작업을 멈춘 뒤 실행하세요. UID/GID·ACL·xattr은 전송하지 않으며 POSIX 권한은 양쪽 지원 시만 비교합니다. 완료는 OS sync/write-through 성공 기준이며 물리 전원 장애의 절대 보장은 아닙니다.
+첫 인계는 snapshot digest 승인이 필요합니다. 독립적인 Target 변경·출처 불명 파일은 덮거나 삭제하지 않습니다. 양쪽 앱·Git 작업을 멈춘 뒤 실행하세요. 파일시스템/Git의 원자적 snapshot은 아닙니다. UID/GID·ACL·xattr·Windows 속성/ADS·하드링크 관계는 전송하지 않으며 POSIX 권한은 양쪽 지원 시만 비교합니다. 완료는 OS sync/write-through 성공 기준이며 물리 전원 장애의 절대 보장은 아닙니다.
+SHA 검증 손상 등 영구 실패의 Abort 결과는 재시작 후에도 실패로 남습니다. Source snapshot 변경에만 새 attempt를 만들며, 이미 Source ACK를 기록한 인계는 되돌리지 않습니다.
 `--wait`는 요청을 내구적으로 저장하고 `WAITING_FOR_PEER`/0으로 반환합니다. 양쪽 Agent가 시작되면 재입력 없이 처리하며 첫 Baseline 승인은 여전히 필요합니다. 자동 시작은 로그인 뒤 사용자 Agent이며 원격 부팅·영구 절전 설정 변경은 하지 않습니다.
 종료는 Source의 `allow_source_shutdown=true`, 명시 옵션, 현재 연결의 양측 최종 검증이 모두 있어야 요청합니다. 종료 실패·응답 유실은 전송 완료와 별도로 6/unknown으로 보고하며 재시작 후 자동 반복하지 않습니다.
+네이티브 검증 workflow는 Linux/macOS 및 hosted Windows 빌드와, 별도 Windows 11 ordinary-user SSH lab을 구분합니다. 수동 `cross_lab`은 사전 구성한 실제 3×3 OS 환경에서만 실행합니다. 각 `handoff-<source>-<target>` environment의 `HANDOFF_CONFIG`(절대 경로), `HANDOFF_PROFILE`(기본 dev), 실행 중인 양쪽 Agent와 승인된 Baseline이 필요합니다. 전용 단일 mapping의 양쪽 루트에 `.filedrust-lab` 파일(`fileDRust native lab v1` + LF)을 두고 다른 사용자 데이터는 넣지 마세요. 이 검증은 종료를 허용하지 않습니다.
 
 ### 원격 동기화
 

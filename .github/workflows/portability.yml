@@ -1,0 +1,112 @@
+name: Native portability
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      windows11:
+        description: Run the preprovisioned ordinary-user Windows 11 SSH lab
+        type: boolean
+        default: false
+      cross_lab:
+        description: Run all nine preprovisioned native source/partner environments
+        type: boolean
+        default: false
+permissions:
+  contents: read
+env:
+  VCPKGRS_DISABLE: '1'
+jobs:
+  native:
+    name: ${{ matrix.os }} unit/CLI (hosted Windows is build support, not Windows 11 acceptance)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Native build
+        run: cargo build --locked --bin fileDRust
+      - name: Scoped native unit and CLI checks
+        shell: bash
+        run: |
+          for module in platform storage configure handoff session protocol agent local_recovery full_sync remote_sync sync_queue util ssh; do
+            cargo test --locked --bin fileDRust "$module::tests" || exit 1
+          done
+          cargo test --locked --test config_errors
+          cargo test --locked --test handoff_cli
+      - name: Prepare Linux private SSH fixture
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y openssh-server
+          sudo mkdir -p /run/sshd
+          sudo passwd -d "$USER"
+      - name: Real native SSH recovery (power-off disabled)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          FILEDRUST_TEST_SSHD: /usr/sbin/sshd
+        run: |
+          cargo test --locked --test handoff_ssh -- --ignored --nocapture
+          cargo test --locked --bin fileDRust remote_sync::ssh_recovery_test::interrupted_upload_replays_durable_queue -- --ignored --exact --nocapture
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - name: Declared minimum Rust version
+        run: cargo +1.89.0 check --locked --bin fileDRust
+  windows11:
+    if: github.event_name == 'workflow_dispatch' && inputs.windows11
+    runs-on: [self-hosted, Windows, X64, windows11]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Require actual Windows 11 workstation
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000) { throw 'Windows 11 workstation required, not hosted Server' }
+      - name: Native ordinary-user unit and CLI checks
+        shell: pwsh
+        run: |
+          foreach ($module in 'platform','storage','configure','handoff','session','protocol','agent','local_recovery','full_sync','remote_sync','sync_queue','util','ssh') {
+            cargo test --locked --bin fileDRust "${module}::tests"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          cargo test --locked --test config_errors
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --test handoff_cli
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --test handoff_ssh -- --ignored --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --bin fileDRust remote_sync::ssh_recovery_test::interrupted_upload_replays_durable_queue -- --ignored --exact --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+  cross_lab:
+    if: github.event_name == 'workflow_dispatch' && inputs.cross_lab
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        source: [linux, windows, macos]
+        target: [linux, windows, macos]
+    runs-on: ${{ fromJSON(matrix.source == 'windows' && '["self-hosted","Windows","X64","windows11","handoff-lab"]' || matrix.source == 'macos' && '["self-hosted","macOS","handoff-lab"]' || '["self-hosted","Linux","handoff-lab"]') }}
+    environment: handoff-${{ matrix.source }}-${{ matrix.target }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exercise the dedicated native partner (no automatic initial approval or shutdown)
+        env:
+          FILEDRUST_TEST_SOURCE_OS: ${{ matrix.source }}
+          FILEDRUST_TEST_TARGET_OS: ${{ matrix.target }}
+          FILEDRUST_TEST_LOCAL_CONFIG: ${{ vars.HANDOFF_CONFIG }}
+          FILEDRUST_TEST_PROFILE: ${{ vars.HANDOFF_PROFILE }}
+        run: cargo test --locked --test native_lab -- --ignored --exact native_cross_host_push_pull_and_tracked_delete --nocapture

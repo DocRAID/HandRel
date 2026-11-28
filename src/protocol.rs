@@ -37,7 +37,7 @@ pub struct SessionInfo {
     pub session_id: String, pub attempt: u64, pub state: State, pub fingerprint: Option<String>,
     pub baseline_id: Option<String>, pub source_manifest_id: Option<String>, pub target_manifest_id: Option<String>,
     pub plan_id: Option<String>, pub receipt: Option<Receipt>, pub source_ack: Option<Ack>,
-    pub decision: Option<Decision>, pub baseline: Option<BaselinePointer>, pub shutdown_outcome: Option<String>,
+    pub decision: Option<Decision>, pub baseline: Option<BaselinePointer>, pub shutdown_outcome: Option<String>, pub abort_code: Option<u8>,
     pub result_code: Option<u8>, pub error: Option<String>, pub completion_confirmed: bool,
 }
 impl From<&Session> for SessionInfo {
@@ -46,7 +46,7 @@ impl From<&Session> for SessionInfo {
             fingerprint: session.profile_fingerprint.clone(), baseline_id: session.baseline_id.clone(),
             source_manifest_id: session.source_manifest_id.clone(), target_manifest_id: session.target_manifest_id.clone(),
             plan_id: session.plan_id.clone(), receipt: session.receiver_receipt.clone(), source_ack: session.source_ack.clone(),
-            decision: None, baseline: None, shutdown_outcome: session.shutdown_outcome.clone(),
+            decision: None, baseline: None, shutdown_outcome: session.shutdown_outcome.clone(), abort_code: None,
             result_code: session.result_code, error: session.last_error.clone(), completion_confirmed: session.completion_confirmed }
     }
 }
@@ -80,7 +80,7 @@ pub enum Body {
     Shutdown { binding: Binding },
     ShutdownReady { binding: Binding },
     ShutdownResult { binding: Binding, result_code: u8, outcome: String },
-    AbortAttempt { binding: Binding, finished: bool },
+    AbortAttempt { binding: Binding, finished: bool, result_code: Option<u8> },
     AbortReady { binding: Binding },
     Aborted {},
     Status {},

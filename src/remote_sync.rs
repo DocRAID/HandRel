@@ -1239,6 +1239,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "ssh_recovery_test.rs"]
 mod ssh_recovery_test;
