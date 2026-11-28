@@ -1,19 +1,19 @@
 [source]
-working_dir = "/home/user"
+working_dir = "./workspace"     # Legacy relative paths are based on the process working directory.
 path_list = ["./dir"]
 reflect_temporary_file = false
 reflect_delete = false
 pending_delete_time = ""        # empty = immediate; "30s" / "5m" / "1h" (bare number = minutes)
 
 [target]
-target_ip = "192.168.xxx.xxx"
+target_ip = "pc-b.example.net"
 # target_port = 22
 # target_known_hosts = "~/.ssh/known_hosts" # native current-user home by default; verify host keys out of band
 target_user = "backup"
-target_working_dir = "/home/backup/backup"
-# ---  Select one of the two authentication methods.  ---
-target_password = "password"
-target_ssh_key = ""     # private key file path; supports ~/.ssh/id_ed*****
+target_working_dir = "./files"  # Legacy SFTP path interpreted by the remote server.
+# Select one login method. Nonblank password wins, preserves spaces, and never falls back to a key.
+# target_password = "password"
+target_ssh_key = "~/.ssh/id_ed25519" # Only ~ or a leading ~/ expands; $HOME and ~other remain literal.
 
 
 [system]
@@ -22,3 +22,38 @@ applier_thread = 3
 [backup]
 source = "./source"
 targets = ["./target1", "./target2"]
+
+# Handoff configuration is independent of the legacy tables above.
+# The schema is available before the Agent/transfer commands; registration is TOML-only.
+# New local relative paths are based on this config's parent, not the process CWD.
+# Device IDs identify PCs, never permanent Source/Target roles.
+[device]
+name = "pc-a"
+
+[agent]
+state_dir = "./.filedrust"      # Private state must be outside every mapped working root.
+reconnect_interval = "30s"     # 1 second to 1 hour; default 30 seconds.
+
+[peers.pc-b]
+connect = true                # Exactly one PC connects; independent of Push/Pull data direction.
+host = "pc-b.example.net"      # host/user/ssh_key required only for connect=true.
+port = 22
+user = "alice"
+ssh_key = "~/.ssh/filedrust_pc_b" # Dedicated unencrypted key, not a general unrestricted shell key.
+known_hosts = "~/.ssh/known_hosts"
+
+[profiles.dev]
+peer = "pc-b"
+exclude = ["**/.cache/**", "**/node_modules/**", "**/*.swp"]
+conflict_policy = "abort"      # Only abort is supported; no automatic conflict resolution.
+delete_policy = "tracked-only" # Or "none"; unknown Target entries are never silently deleted.
+allow_source_shutdown = false # Local approval only, never changed by a peer; disabled by default.
+allow_protected_paths = false # Local opt-in for protected paths; keep false for ordinary work.
+
+[[profiles.dev.paths]]
+id = "work"                   # Same map ID on both PCs; IDs contain 1–64 ASCII letters/digits/_/-.
+local_path = "./data"         # Source must exist; Target may be missing until approved application.
+remote_path = "~/workspace/dev" # The peer interprets native syntax and must match its own local_path.
+# On pc-b, use device.name="pc-b", peers.pc-a.connect=false and a reciprocal profile:
+# peer="pc-a", local_path="~/workspace/dev", remote_path=<pc-a's actual data path>.
+# Mapping roots may not overlap each other or state_dir. Links/reparse/special files are rejected.

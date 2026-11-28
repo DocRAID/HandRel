@@ -29,6 +29,9 @@ use walkdir::WalkDir;
 #[command(name = "fileDRust2")]
 #[command(about = "Multipurpose backup tools", long_about = None)]
 struct Cli {
+    #[arg(long, global = true, default_value = "config.toml")]
+    config: PathBuf,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -94,6 +97,7 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> io::Result<()> {
     let cli = Cli::parse();
+    let config_path = std::path::absolute(&cli.config)?;
     let _log_handle = log_init(PathBuf::from("log/fileDRust.log"))?;
     trace!(
         "=============== [ Start at : {}-{}-{} {}:{}:{} ] ================",
@@ -110,7 +114,7 @@ fn run() -> io::Result<()> {
 
     match cli.command {
         Commands::Backup { source, targets } => {
-            let config = match get_config() {
+            let config = match get_config(&config_path) {
                 Ok(config) => Some(config),
                 Err(_) if source.is_some() && targets.is_some() => None,
                 Err(err) => return Err(err),
@@ -129,7 +133,7 @@ fn run() -> io::Result<()> {
             perform_restore(backup_path, restore_to)?;
         }
         Commands::Sync { all } => {
-            remote_sync(get_config()?, all)?;
+            remote_sync(get_config(&config_path)?, all)?;
         }
     }
 
