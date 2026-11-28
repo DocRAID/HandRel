@@ -1,4 +1,3 @@
-use log::trace;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::option::Option;
@@ -89,23 +88,22 @@ pub struct SystemConfig {
     pub applier_thread: Option<usize>,
 }
 
-pub(crate) fn get_config() -> Option<Config> {
-    let mut path = env::current_dir().unwrap();
-    path.push("config.toml");
-    let config_contents = match fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(e) => {
-            trace!("config.toml 파일이 존재하지 않습니다: {e}");
-            return None;
-        }
-    };
-    match toml::from_str(&config_contents) {
-        Ok(config) => Some(config),
-        Err(err) => {
-            trace!("config.toml 파싱 실패: {err}");
-            None
-        }
-    }
+pub(crate) fn get_config() -> io::Result<Config> {
+    let path = env::current_dir()
+        .map_err(|err| io::Error::new(err.kind(), format!("Cannot locate config.toml: {err}")))?
+        .join("config.toml");
+    let config_contents = fs::read_to_string(&path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("Cannot read configuration {}: {err}", path.display()),
+        )
+    })?;
+    toml::from_str(&config_contents).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Cannot parse configuration {}: {err}", path.display()),
+        )
+    })
 }
 
 impl SourceConfig {

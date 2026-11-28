@@ -6,7 +6,7 @@ mod remote_sync;
 mod sync_queue;
 mod util;
 
-use crate::configure::{get_config, BackupConfig, Config};
+use crate::configure::{get_config, BackupConfig};
 use crate::local_recovery::{perform_backup, perform_restore};
 use crate::logging::log_init;
 use crate::remote_sync::remote_sync;
@@ -17,7 +17,6 @@ use log::{info, log, trace, warn};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::option::Option;
-use std::process::exit;
 use std::sync::mpsc::{RecvError, Sender};
 use std::sync::{mpsc, Arc};
 use std::{fs, io, path::PathBuf, time::SystemTime};
@@ -96,16 +95,13 @@ fn main() -> io::Result<()> {
     info!("fileDRust started.");
     trace!("{:?}", &cli);
 
-    let config: Option<configure::Config> = match get_config() {
-        Some(conf) => Some(conf),
-        None => {
-            trace!("config.toml 설정이 유효하지 않습니다.");
-            None
-        }
-    };
-
     match cli.command {
         Commands::Backup { source, targets } => {
+            let config = match get_config() {
+                Ok(config) => Some(config),
+                Err(_) if source.is_some() && targets.is_some() => None,
+                Err(err) => return Err(err),
+            };
             let thread_limit = config.as_ref().and_then(|c| c.system.applier_thread);
             let (source, targets) = resolve_backup(source, targets, config.and_then(|c| c.backup))?;
             if targets.len() == 1 {
@@ -119,15 +115,9 @@ fn main() -> io::Result<()> {
         } => {
             perform_restore(backup_path, restore_to)?;
         }
-        Commands::Sync { all } => match config {
-            None => {
-                info!("config.toml 설정파일이 없습니다.");
-                exit(0);
-            }
-            Some(config_info) => {
-                remote_sync(config_info, all)?;
-            }
-        },
+        Commands::Sync { all } => {
+            remote_sync(get_config()?, all)?;
+        }
     }
 
     Ok(())
