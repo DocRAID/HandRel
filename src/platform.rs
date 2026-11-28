@@ -257,8 +257,11 @@ fn windows_argument(value: &str) -> String {
     result.extend(std::iter::repeat_n('\\', slashes * 2)); result.push('"'); result
 }
 fn native_output(command: &mut std::process::Command) -> io::Result<Vec<u8>> {
-    let output = command.output()?;
-    if !output.status.success() { return Err(io::Error::other(format!("{command:?}: {}", String::from_utf8_lossy(&output.stderr)))); }
+    let output = command.output().map_err(|error| io::Error::new(error.kind(), format!("cannot start {command:?}: {}", crate::logging::diagnostic(&error))))?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!("{command:?} failed status={}; stdout={:?}; stderr={:?}",
+            output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))));
+    }
     Ok(output.stdout)
 }
 #[cfg(unix)]
@@ -468,6 +471,20 @@ mod tests {
         let path = root.join("other.service"); std::fs::write(&path, b"unrelated user job").unwrap();
         assert_eq!(owned_job(&path, "fileDRust config-sha256=unrelated").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read(&path).unwrap(), b"unrelated user job"); std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn missing_native_command_reports_program_and_original_error_kind() {
+        let program = std::env::temp_dir().join(format!("filedrust-missing-command-{}", std::process::id())).join("missing.exe");
+        let error = native_output(&mut std::process::Command::new(&program)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound); assert!(error.to_string().contains("filedrust-missing-command"));
+        assert!(error.to_string().contains("os_error=Some("));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn failed_native_command_keeps_status_and_both_output_channels() {
+        let error = native_output(std::process::Command::new("sh").args(["-c", "printf 'manager diagnostic'; printf 'access refused' >&2; exit 7"])).unwrap_err();
+        let report = error.to_string();
+        assert!(report.contains("status=exit status: 7")); assert!(report.contains("stdout=\"manager diagnostic\"")); assert!(report.contains("stderr=\"access refused\""));
     }
     #[cfg(target_os="linux")]
     #[test]

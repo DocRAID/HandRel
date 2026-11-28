@@ -102,6 +102,9 @@ fn malformed_or_unknown_state_never_becomes_empty_history() {
     for content in [fs::read(&path).unwrap(), b"broken".to_vec()] {
         fs::write(&path, content).unwrap();
         let output = fixture.run(&["status", "--json"]); assert!(!output.status.success()); assert!(output.stdout.is_empty());
+        let report = String::from_utf8_lossy(&output.stderr);
+        assert!(report.contains(&format!("platform={}/{}", std::env::consts::OS, std::env::consts::ARCH)), "{report}");
+        assert!(report.contains("kind=InvalidData"), "{report}");
     }
     let output = fixture.run(&["cancel", "../outside", "--json"]); assert_eq!(output.status.code(), Some(2));
     assert_eq!(fs::read_dir(fixture.0.join("state/cancel")).unwrap().count(), 0);

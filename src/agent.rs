@@ -169,7 +169,8 @@ pub fn serve<S: Read + Write>(
                 if let Body::WriteChunk { length, .. } = &request.body { protocol::read_chunk(stream, &mut buffer, *length)?; }
                 match handler(&request, negotiated, &mut buffer) {
                     Ok(body) => body,
-                    Err(err) => Body::Error { code: handoff::error_code(&err), retryable: handoff::retryable(&err), message: err.to_string() },
+                    Err(err) => Body::Error { code: handoff::error_code(&err), retryable: handoff::retryable(&err),
+                        message: format!("device={} peer={} config={}: {}", config.device.name, bound_peer, config_path.display(), crate::logging::diagnostic(&err)) },
                 }
             }
         };
@@ -638,7 +639,10 @@ impl<'a> Engine<'a> {
             let _ = generation.as_ref().map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
             if agent_epoch(self.store, &self.config.device.name)? != self.epoch || self.session.completion_epoch.as_ref() != Some(&self.epoch) { return Err(handoff::failure(6, "completion belongs to a previous Agent execution; shutdown disarmed")); }
             if std::fs::canonicalize(self.config_path)? != self.config_path { return Err(handoff::failure(6, "Source configuration path changed")); }
-            let fresh = crate::configure::get_handoff_config(self.config_path).map_err(|_| handoff::failure(6, "Source configuration no longer validates; inspect the local configuration"))?;
+            // This outcome reaches the peer; TOML error excerpts may contain unrelated legacy credentials.
+            let fresh = crate::configure::get_handoff_config(self.config_path).map_err(|error| handoff::failure(6,
+                format!("Source configuration no longer validates at {} [kind={:?} os_error={:?}]; run local fileDRust --config <this config> status for parser details",
+                    self.config_path.display(), error.kind(), error.raw_os_error())))?;
             let profile = fresh.profiles.get(&self.session.profile).ok_or_else(|| handoff::failure(6, "Source profile removed"))?;
             if fresh.device.name != self.session.source || fresh.agent.state_dir != self.store.root || profile.peer != self.peer
                 || !self.config.profiles[&self.session.profile].allow_source_shutdown || !profile.allow_source_shutdown
@@ -657,14 +661,15 @@ impl<'a> Engine<'a> {
         })();
         if let Err(error) = checks {
             let code = match handoff::error_code(&error) { 4 => 4, 5 => 5, _ => 6 };
-            if code == 4 || code == 5 { self.session.result_code = Some(code); self.store.transition(&mut self.session, if code == 5 { session::State::Cancelled } else { session::State::Failed }, Some(error.to_string()))?; }
-            return self.shutdown_result(binding, code, format!("not requested: {error}"));
+            let diagnostic = crate::logging::diagnostic(&error);
+            if code == 4 || code == 5 { self.session.result_code = Some(code); self.store.transition(&mut self.session, if code == 5 { session::State::Cancelled } else { session::State::Failed }, Some(diagnostic.clone()))?; }
+            return self.shutdown_result(binding, code, format!("not requested: {diagnostic}"));
         }
         self.shutdown_intent(binding)?;
         let result = self.check_cancel().and_then(|_| adapter());
         match result {
             Ok(()) => self.shutdown_result(binding, 0, "accepted by OS; physical power-off not observed".into()),
-            Err(error) => self.shutdown_result(binding, if handoff::error_code(&error) == 5 { 5 } else { 6 }, format!("shutdown failed or not requested: {error}")),
+            Err(error) => self.shutdown_result(binding, if handoff::error_code(&error) == 5 { 5 } else { 6 }, format!("shutdown failed or not requested: {}", crate::logging::diagnostic(&error))),
         }
     }
     fn shutdown_message(&mut self, binding: &session::Binding) -> io::Result<Body> {
@@ -742,18 +747,21 @@ impl<'a> Engine<'a> {
     }
     pub fn fail(&mut self, error: &io::Error) -> io::Result<()> {
         if self.session.state == session::State::ShutdownRequested { return Ok(()); }
-        let code = handoff::error_code(error); self.session.result_code = Some(code); self.session.last_error = Some(error.to_string());
+        let message = format!("device={} peer={} profile={} phase={} attempt={} config={} state_dir={}: {}",
+            self.config.device.name, self.peer, self.session.profile, self.session.state.label(), self.session.attempt,
+            self.config_path.display(), self.store.root.display(), crate::logging::diagnostic(error));
+        let code = handoff::error_code(error); self.session.result_code = Some(code); self.session.last_error = Some(message.clone());
         self.session.cancel_generation = self.store.cancel_generation(&self.session.session_id)?;
         if self.session.state == session::State::Completed {
             if handoff::retryable(error) { return self.store.save_session(&self.session); }
             if self.source() || self.session.completion_confirmed { self.session.completion_confirmed = true; }
-            return self.store.transition(&mut self.session, if code == 3 { session::State::Conflict } else if code == 5 { session::State::Cancelled } else { session::State::Failed }, Some(error.to_string()));
+            return self.store.transition(&mut self.session, if code == 3 { session::State::Conflict } else if code == 5 { session::State::Cancelled } else { session::State::Failed }, Some(message));
         }
         if self.session.state == session::State::Cancelled && code == 5 { return self.store.save_session(&self.session); }
         let next = if code == 5 { session::State::CancelRequested } else if code == 3 { session::State::Conflict }
             else if handoff::retryable(error) { self.session.next_retry_at = Some(session::now() + self.config.agent.reconnect_delay()?.as_secs()); session::State::RetryPending }
             else { session::State::Failed };
-        self.store.transition(&mut self.session, next, Some(error.to_string()))
+        self.store.transition(&mut self.session, next, Some(message))
     }
     pub fn dispatch(&mut self, envelope: &Envelope, buffer: &mut Vec<u8>) -> io::Result<Body> {
         let result = match &envelope.body {
@@ -1163,7 +1171,7 @@ pub fn run(config: &HandoffConfig, config_path: &Path) -> io::Result<()> {
                 }
                 if let Some(request) = requests.first() {
                     if let Err(error) = execute(config, config_path, &store, peer, request, &mut rpc, &negotiated) {
-                        eprintln!("{}: {error}", request.session_id);
+                        eprintln!("{} peer={peer} profile={}: {}", request.session_id, request.profile, crate::logging::diagnostic(&error));
                         let mut local_request = request.clone(); local_request.peer = peer.clone(); store.submit(&local_request)?;
                         let mut saved = match store.session(&request.session_id)? { Some(saved) => saved, None => session::Session::new(&local_request)? };
                         if matches!(saved.state, session::State::Created | session::State::WaitingForPeer) {
@@ -1175,7 +1183,9 @@ pub fn run(config: &HandoffConfig, config_path: &Path) -> io::Result<()> {
                 Ok(())
             })();
             if let Err(error) = result {
-                store.peer(peer, Some(error.to_string()), None)?;
+                let diagnostic = format!("device={} peer={peer} config={} state_dir={}: {}", config.device.name, config_path.display(), store.root.display(), crate::logging::diagnostic(&error));
+                eprintln!("{diagnostic}");
+                store.peer(peer, Some(diagnostic.clone()), None)?;
                 if handoff::error_code(&error) == 2 { blocked.insert(peer.clone(), error.to_string()); }
                 for request in requests {
                     let mut saved = match store.session(&request.session_id)? { Some(saved) => saved, None => session::Session::new(&request)? };
@@ -1184,7 +1194,7 @@ pub fn run(config: &HandoffConfig, config_path: &Path) -> io::Result<()> {
                     saved.next_retry_at = retry.then(|| session::now() + interval.as_secs()); store.save_session(&saved)?;
                     let state = if !retry { session::State::Failed } else if saved.state == session::State::CancelRequested { session::State::CancelRequested }
                         else if saved.profile_fingerprint.is_some() { session::State::RetryPending } else if request.wait { session::State::WaitingForPeer } else { session::State::Failed };
-                    store.transition(&mut saved, state, Some(error.to_string()))?;
+                    store.transition(&mut saved, state, Some(diagnostic.clone()))?;
                 }
             }
         }
@@ -1228,7 +1238,7 @@ pub fn submit(config: &HandoffConfig, config_path: &Path, profile_name: &str, se
             print_result(&result, json)?; return Ok(1);
         }
         if let Err(error) = require_agent(&store) {
-            eprintln!("{}: {error}; request remains durable, not completed", request.session_id); return Ok(1);
+            eprintln!("{}: {}; request remains durable, not completed", request.session_id, crate::logging::diagnostic(&error)); return Ok(1);
         }
         std::thread::sleep(Duration::from_millis(50));
     }

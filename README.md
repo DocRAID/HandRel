@@ -108,6 +108,7 @@ SHA 검증 손상 등 영구 실패의 Abort 결과는 재시작 후에도 실�
 `--wait`는 요청을 내구적으로 저장하고 `WAITING_FOR_PEER`/0으로 반환합니다. 양쪽 Agent가 시작되면 재입력 없이 처리하며 첫 Baseline 승인은 여전히 필요합니다. 자동 시작은 로그인 뒤 사용자 Agent이며 원격 부팅·영구 절전 설정 변경은 하지 않습니다.
 종료는 Source의 `allow_source_shutdown=true`, 명시 옵션, 현재 연결의 양측 최종 검증이 모두 있어야 요청합니다. 종료 실패·응답 유실은 전송 완료와 별도로 6/unknown으로 보고하며 재시작 후 자동 반복하지 않습니다.
 네이티브 검증 workflow는 Linux/macOS 및 hosted Windows 빌드와, 별도 Windows 11 ordinary-user SSH lab을 구분합니다. 수동 `cross_lab`은 사전 구성한 실제 3×3 OS 환경에서만 실행합니다. 각 `handoff-<source>-<target>` environment의 `HANDOFF_CONFIG`(절대 경로), `HANDOFF_PROFILE`(기본 dev), 실행 중인 양쪽 Agent와 승인된 Baseline이 필요합니다. 전용 단일 mapping의 양쪽 루트에 `.filedrust-lab` 파일(`fileDRust native lab v1` + LF)을 두고 다른 사용자 데이터는 넣지 마세요. 이 검증은 종료를 허용하지 않습니다.
+오류에는 OS/아키텍처·오류 종류·가능한 OS 오류 코드와 원인 체인을 출력합니다. Agent 실패는 peer/profile/단계/attempt/config/state 경로를 내구 기록에 남기며 `--json status`/`sessions`에서도 확인할 수 있습니다. 네이티브 명령 실패는 명령·종료 상태·stdout/stderr를 보존합니다. Windows/macOS 실기 수용 검증은 아직 미실행입니다.
 
 ### 원격 동기화
 

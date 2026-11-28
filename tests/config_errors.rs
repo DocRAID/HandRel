@@ -51,6 +51,8 @@ fn assert_config_failure(dir: &TestDir, cause: &str) {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(cause), "{stderr}");
         assert!(stderr.contains(dir.0.join("config.toml").to_str().unwrap()), "{stderr}");
+        assert!(stderr.contains(&format!("platform={}/{}", std::env::consts::OS, std::env::consts::ARCH)), "{stderr}");
+        assert!(stderr.contains("kind="), "{stderr}");
     }
 }
 

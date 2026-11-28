@@ -109,7 +109,7 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(code) => std::process::ExitCode::from(code),
         Err(err) => {
-            eprintln!("Error: {err}");
+            eprintln!("Error: {}", logging::diagnostic(&err));
             std::process::ExitCode::from(handoff::error_code(&err))
         }
     }
@@ -147,7 +147,8 @@ fn run() -> io::Result<u8> {
         }
         Commands::Agent { command: command @ (AgentCommand::Install | AgentCommand::Uninstall) } => {
             let config_path = fs::canonicalize(&config_path)?; let config = configure::get_handoff_config(&config_path)?;
-            platform::autostart(&config_path, &config.agent.state_dir, matches!(command, AgentCommand::Uninstall))?;
+            platform::autostart(&config_path, &config.agent.state_dir, matches!(command, AgentCommand::Uninstall))
+                .map_err(|error| io::Error::new(error.kind(), format!("Agent {command:?} config={} state_dir={}: {}", config_path.display(), config.agent.state_dir.display(), logging::diagnostic(&error))))?;
             if cli.json { println!("{}", serde_json::json!({"autostart": if matches!(command, AgentCommand::Uninstall) { "removed" } else { "installed" }, "config":config_path})); }
             else { println!("User-login autostart {}", if matches!(command, AgentCommand::Uninstall) { "removed" } else { "installed" }); }
         }
