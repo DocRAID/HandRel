@@ -9,6 +9,7 @@ mod platform;
 mod storage;
 mod ssh;
 mod handoff;
+mod session;
 
 use crate::configure::{get_config, BackupConfig};
 use crate::local_recovery::{perform_backup, perform_restore};
@@ -32,6 +33,8 @@ use walkdir::WalkDir;
 struct Cli {
     #[arg(long, global = true, default_value = "config.toml")]
     config: PathBuf,
+    #[arg(long, global = true)]
+    json: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -62,6 +65,12 @@ enum Commands {
         #[arg(short = 'a', long)]
         all: bool,
     },
+    /// Show cached peer observations and durable handoff state.
+    Status,
+    /// List durable handoff session history.
+    Sessions,
+    /// Publish a cancellation request; cannot undo an OS shutdown request.
+    Cancel { session_id: String },
 }
 
 fn resolve_backup(
@@ -91,7 +100,7 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("Error: {err}");
-            std::process::ExitCode::FAILURE
+            std::process::ExitCode::from(if matches!(err.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied) { 2 } else { 1 })
         }
     }
 }
@@ -135,6 +144,45 @@ fn run() -> io::Result<()> {
         }
         Commands::Sync { all } => {
             remote_sync(get_config(&config_path)?, all)?;
+        }
+        Commands::Status | Commands::Sessions => {
+            let config = configure::get_handoff_config(&config_path)?;
+            let store = session::Store::existing(&config.agent.state_dir)?;
+            let mut sessions = match &store { Some(store) => store.sessions()?, None => Vec::new() };
+            if let Some(store) = &store {
+                for session in &mut sessions {
+                    if !matches!(session.state, session::State::ShutdownRequested | session::State::Cancelled) && store.cancelled(&session.session_id)? {
+                        session.state = session::State::CancelRequested;
+                    }
+                }
+            }
+            let status = matches!(cli.command, Commands::Status);
+            let peers = match &store {
+                Some(store) if status => store.peer_status(config.peers.keys().cloned())?,
+                _ => Default::default(),
+            };
+            if cli.json {
+                let results: Vec<_> = sessions.iter().map(session::Session::result).collect();
+                let value = if status { serde_json::json!({"device":config.device.name,"peers":peers,"sessions":results}) } else { serde_json::json!(results) };
+                println!("{}", serde_json::to_string(&value).map_err(io::Error::other)?);
+            } else {
+                for (peer, observation) in peers {
+                    println!("Peer {peer}: last_seen={:?} (cached, not current online status) last_error={:?}", observation.last_seen, observation.last_error);
+                }
+                if sessions.is_empty() { println!("No handoff sessions."); }
+                for session in sessions {
+                    println!("{} {}→{} {} bytes={} changed={} deleted={} conflicts={} error={:?} shutdown={:?}",
+                        session.session_id, session.source, session.target, session.state.label(), session.bytes, session.changed, session.deleted,
+                        session.conflicts, session.last_error, session.shutdown_outcome);
+                }
+            }
+        }
+        Commands::Cancel { session_id } => {
+            let config = configure::get_handoff_config(&config_path)?;
+            let store = session::Store::existing(&config.agent.state_dir)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown session ID"))?;
+            let session = store.cancel(&session_id)?;
+            if cli.json { println!("{}", serde_json::to_string(&session.result()).map_err(io::Error::other)?); }
+            else { println!("{} {}", session.session_id, session.state.label()); }
         }
     }
 

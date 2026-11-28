@@ -69,6 +69,154 @@ pub(crate) fn sync_directory_handle(directory: &Dir) -> io::Result<()> {
     }
 }
 
+pub fn validate_private_path(path: &Path, directory: bool) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    validate_file_type(&metadata)?;
+    if metadata.is_dir() != directory {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected private state file type"));
+    }
+    let parent = if directory { path } else { path.parent().ok_or_else(|| io::Error::other("state file has no parent"))? };
+    let _pinned = crate::storage::open_directory(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "private state must be owned by this user with no group/other permissions"));
+        }
+    }
+    #[cfg(windows)]
+    private_windows::validate_acl(path)?;
+    Ok(())
+}
+
+pub fn ensure_private_directory(path: &Path) -> io::Result<()> {
+    match validate_private_path(path, true) {
+        Ok(()) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let parent_path = path.parent().ok_or_else(|| io::Error::other("state directory has no parent"))?;
+    create_dir_all(parent_path)?;
+    let parent = crate::storage::open_directory(parent_path)?;
+    let name = path.file_name().ok_or_else(|| io::Error::other("state directory has no basename"))?;
+    #[cfg(unix)]
+    {
+        use cap_std::fs::DirBuilderExt;
+        let mut builder = cap_std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match parent.create_dir_with(name, &builder) {
+            Ok(()) => sync_directory_handle(&parent)?,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    #[cfg(windows)]
+    private_windows::create(&parent, name)?;
+    validate_private_path(path, true)
+}
+
+#[cfg(windows)]
+mod private_windows {
+    use super::*;
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::*;
+    use windows_sys::Win32::Security::Authorization::*;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    fn wide(value: &OsStr) -> Vec<u16> { value.encode_wide().chain(Some(0)).collect() }
+    unsafe fn sid_text(sid: *mut c_void) -> io::Result<String> {
+        let mut text = null_mut();
+        if ConvertSidToStringSidW(sid, &mut text) == 0 { return Err(io::Error::last_os_error()); }
+        let mut length = 0;
+        while *text.add(length) != 0 { length += 1; }
+        let result = String::from_utf16(std::slice::from_raw_parts(text, length))
+            .map_err(|_| io::Error::other("invalid SID string"));
+        LocalFree(text.cast());
+        result
+    }
+    fn user_sid() -> io::Result<String> {
+        unsafe {
+            let mut token = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 { return Err(io::Error::last_os_error()); }
+            let result = (|| {
+                let mut length = 0;
+                GetTokenInformation(token, TokenUser, null_mut(), 0, &mut length);
+                if length == 0 { return Err(io::Error::last_os_error()); }
+                let mut buffer = vec![0usize; (length as usize + size_of::<usize>() - 1) / size_of::<usize>()];
+                if GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), length, &mut length) == 0 { return Err(io::Error::last_os_error()); }
+                sid_text((*(buffer.as_ptr().cast::<TOKEN_USER>())).User.Sid)
+            })();
+            CloseHandle(token);
+            result
+        }
+    }
+    pub fn validate_acl(path: &Path) -> io::Result<()> {
+        let user = user_sid()?;
+        unsafe {
+            let mut owner = null_mut();
+            let mut dacl = null_mut();
+            let mut descriptor = null_mut();
+            let code = GetNamedSecurityInfoW(wide(path.as_os_str()).as_ptr(), SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &mut owner, null_mut(), &mut dacl, null_mut(), &mut descriptor);
+            if code != 0 { return Err(io::Error::from_raw_os_error(code as i32)); }
+            let result = (|| {
+                if owner.is_null() || dacl.is_null() || sid_text(owner)? != user {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "private state owner/DACL is not restricted"));
+                }
+                let mut user_allowed = false;
+                let mut system_allowed = false;
+                for index in 0..(*dacl).AceCount {
+                    let mut ace = null_mut();
+                    if GetAce(dacl, index as u32, &mut ace) == 0 { return Err(io::Error::last_os_error()); }
+                    if (*(ace.cast::<ACE_HEADER>())).AceType != ACCESS_ALLOWED_ACE_TYPE as u8 {
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsupported private state ACL entry"));
+                    }
+                    let entry = ace.cast::<ACCESS_ALLOWED_ACE>();
+                    let sid = sid_text(std::ptr::addr_of_mut!((*entry).SidStart).cast())?;
+                    if sid == user { user_allowed = true; }
+                    else if sid == "S-1-5-18" { system_allowed = true; }
+                    else { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "private state ACL grants another principal access")); }
+                }
+                if !user_allowed || !system_allowed { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "private state requires user and SYSTEM ACL entries")); }
+                Ok(())
+            })();
+            LocalFree(descriptor);
+            result
+        }
+    }
+    pub fn create(parent: &Dir, name: &OsStr) -> io::Result<()> {
+        let user = user_sid()?;
+        let sddl = wide(OsStr::new(&format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{user})")));
+        unsafe {
+            let mut descriptor = null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()) == 0 { return Err(io::Error::last_os_error()); }
+            let attributes = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor, bInheritHandle: 0 };
+            let result = (|| {
+                loop {
+                    let temporary = format!(".filedrust-private-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+                    let path = crate::storage::directory_path(parent)?.join(&temporary);
+                    if CreateDirectoryW(wide(path.as_os_str()).as_ptr(), &attributes) == 0 {
+                        let error = io::Error::last_os_error();
+                        if error.kind() == io::ErrorKind::AlreadyExists { continue; }
+                        return Err(error);
+                    }
+                    let result = crate::storage::publish_entry(parent, OsStr::new(&temporary), parent, name).map_err(io::Error::from);
+                    if result.is_err() { let _ = parent.remove_dir(&temporary); }
+                    return result;
+                }
+            })();
+            LocalFree(descriptor);
+            result
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

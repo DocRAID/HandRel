@@ -24,6 +24,7 @@ SSH 기반의 파일 백업·복원 및 **작업 인계(Handoff)** 를 지원하
 - 원격 동기화 필수 : `[source]`, `[target]`, `[system]`
 - 로컬 백업 설정 :  `[backup]`
 - Handoff Peer/Profile 설정 : `config.toml.sample` 주석 참고(전송 명령은 후속 구현)
+`status`, `sessions`, `cancel <SESSION_ID>`로 저장된 상태를 조회·취소 요청할 수 있습니다. `--json`은 stdout을 JSON 결과 전용으로 둡니다.
 
 `sync`는 설정 파일이 없거나 읽기·파싱에 실패하면 오류를 출력하고 실패 코드로 종료합니다.
 경로를 모두 지정한 로컬 백업·복원은 설정 파일 없이 실행할 수 있습니다.
