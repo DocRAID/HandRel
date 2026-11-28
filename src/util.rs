@@ -29,6 +29,8 @@ pub(crate) enum PathState {
 pub struct RemoteSync {
     session: Option<Session>,
     config: Config,
+    #[cfg(test)]
+    test_connection: Option<(std::net::SocketAddr, PathBuf)>,
 }
 
 impl RemoteSync {
@@ -36,7 +38,31 @@ impl RemoteSync {
         Self {
             session: None,
             config,
+            #[cfg(test)]
+            test_connection: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_connection(
+        config: Config,
+        address: std::net::SocketAddr,
+        known_hosts: PathBuf,
+    ) -> Self {
+        let mut remote = Self::new(config);
+        remote.test_connection = Some((address, known_hosts));
+        remote
+    }
+
+    fn known_hosts_path(&self) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+        #[cfg(test)]
+        if let Some((_, path)) = &self.test_connection {
+            return Ok(path.clone());
+        }
+        let home = env::var_os("HOME").ok_or(
+            "SSH server identity verification failed: HOME is not set; login authentication was not attempted",
+        )?;
+        Ok(PathBuf::from(home).join(".ssh/known_hosts"))
     }
 
     pub fn is_connected(&self) -> bool {
@@ -68,6 +94,8 @@ impl RemoteSync {
             .to_socket_addrs()?
             .next()
             .ok_or("failed to resolve target IP")?;
+        #[cfg(test)]
+        let addr = self.test_connection.as_ref().map_or(addr, |(address, _)| *address);
         let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
         tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
         tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
@@ -81,13 +109,10 @@ impl RemoteSync {
             TargetAuthentication::PrivateKey(_) => "SSH private key (target_ssh_key)",
         };
         info!("SSH login method: {method}; verifying server identity before sending credentials");
-        let home = env::var_os("HOME").ok_or(
-            "SSH server identity verification failed: HOME is not set; login authentication was not attempted",
-        )?;
+        let known_hosts = self.known_hosts_path()?;
         let mut hosts = session.known_hosts().map_err(|err| {
             format!("SSH server identity verification failed: {err}; login authentication was not attempted")
         })?;
-        let known_hosts = PathBuf::from(home).join(".ssh/known_hosts");
         hosts.read_file(&known_hosts, KnownHostFileKind::OpenSSH).map_err(|err| {
             format!(
                 "SSH server identity verification failed: cannot read {}: {err}; login authentication was not attempted. known_hosts is the server trust list, not a login key; verify the server fingerprint and register its key first",

@@ -1238,3 +1238,7 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "ssh_recovery_test.rs"]
+mod ssh_recovery_test;
