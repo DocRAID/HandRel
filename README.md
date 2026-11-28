@@ -94,12 +94,16 @@ fileDRust --config pc-a.toml agent run  # 양쪽 PC에서 각각 실행
 fileDRust push dev                     # local Source → peer Target
 fileDRust push dev --approve-initial <출력된 SHA-256 digest>
 fileDRust pull dev                     # peer Source → local Target
+fileDRust handoff dev --wait           # 오프라인 예약 접수, 완료와 구분
 fileDRust verify dev                   # 파일/Baseline 변경 없이 전체 비교
 fileDRust --json status
 fileDRust cancel <SESSION_ID>
+fileDRust --config pc-a.toml agent install   # 현재 사용자 로그인 후 자동 복구
+fileDRust --config pc-a.toml agent uninstall
 ```
 
 첫 인계는 snapshot digest 승인이 필요합니다. 독립적인 Target 변경·출처 불명 파일은 덮거나 삭제하지 않습니다. Git 작업을 멈춘 뒤 실행하세요. UID/GID·ACL·xattr은 전송하지 않으며 POSIX 권한은 양쪽 지원 시만 비교합니다. 완료는 OS sync/write-through 성공 기준이며 물리 전원 장애의 절대 보장은 아닙니다.
+`--wait`는 요청을 내구적으로 저장하고 `WAITING_FOR_PEER`/0으로 반환합니다. 양쪽 Agent가 시작되면 재입력 없이 처리하며 첫 Baseline 승인은 여전히 필요합니다. 자동 시작은 로그인 뒤 사용자 Agent이며 원격 부팅·영구 절전 설정 변경은 하지 않습니다.
 
 ### 원격 동기화
 
@@ -126,5 +130,5 @@ cargo run sync --all
 현재 미지원 기능 중 개선 후보입니다.
 
 - 증분 백업과 세대 보관 정책
-- 프로세스 중단 중 발생한 변경 자동 탐색
+- legacy `sync`의 프로세스 중단 중 발생한 변경 자동 탐색
 - 암호가 설정된 SSH 개인 키 지원

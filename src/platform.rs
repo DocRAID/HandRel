@@ -155,7 +155,7 @@ mod private_windows {
         LocalFree(text.cast());
         result
     }
-    fn user_sid() -> io::Result<String> {
+    pub(super) fn user_sid() -> io::Result<String> {
         unsafe {
             let mut token = null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 { return Err(io::Error::last_os_error()); }
@@ -232,6 +232,156 @@ mod private_windows {
     }
 }
 
+
+#[cfg(any(target_os="macos", windows))]
+fn xml(value: &str) -> String {
+    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;").replace('\r', "&#13;")
+}
+#[cfg(target_os="linux")]
+fn systemd_quote(value: &str) -> String {
+    let mut result = String::from("\"");
+    for c in value.chars() {
+        match c { '\\' => result.push_str("\\\\"), '"' => result.push_str("\\\""), '%' => result.push_str("%%"),
+            c if c.is_ascii_control() => { use std::fmt::Write; write!(&mut result, "\\x{:02x}", c as u32).unwrap(); }, c => result.push(c) }
+    }
+    result.push('"'); result
+}
+#[cfg(any(windows, test))]
+fn windows_argument(value: &str) -> String {
+    let mut result = String::from("\""); let mut slashes = 0;
+    for c in value.chars() {
+        if c == '\\' { slashes += 1; continue; }
+        result.extend(std::iter::repeat_n('\\', if c == '"' { slashes * 2 + 1 } else { slashes })); slashes = 0; result.push(c);
+    }
+    result.extend(std::iter::repeat_n('\\', slashes * 2)); result.push('"'); result
+}
+fn native_output(command: &mut std::process::Command) -> io::Result<Vec<u8>> {
+    let output = command.output()?;
+    if !output.status.success() { return Err(io::Error::other(format!("{command:?}: {}", String::from_utf8_lossy(&output.stderr)))); }
+    Ok(output.stdout)
+}
+#[cfg(unix)]
+fn validate_job_path(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    for parent in path.ancestors().skip(1) {
+        let metadata = std::fs::symlink_metadata(parent)?;
+        if !metadata.is_dir() || (metadata.uid() != unsafe { libc::geteuid() } && metadata.uid() != 0)
+            || metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0 { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "autostart path is writable by another user")); }
+    }
+    Ok(())
+}
+fn owned_job(path: &Path, marker: &str) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+        Ok(metadata) => {
+            validate_file_type(&metadata)?;
+            if !metadata.is_file() { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "autostart path is not a regular file")); }
+            #[cfg(unix)] { use std::os::unix::fs::MetadataExt; if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "autostart file is not owned safely")); } }
+        }
+    }
+    let bytes = std::fs::read(path)?;
+    if !bytes.windows(marker.len()).any(|window| window == marker.as_bytes()) { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "autostart name belongs to another job/configuration")); }
+    Ok(true)
+}
+pub fn autostart(config: &Path, state: &Path, remove: bool) -> io::Result<()> {
+    let executable = std::fs::canonicalize(std::env::current_exe()?)?;
+    let executable = executable.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "autostart executable must be UTF-8"))?;
+    let config_text = config.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "autostart config must be UTF-8"))?;
+    let state_text = state.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "autostart state must be UTF-8"))?;
+    if !config.is_absolute() || !state.is_absolute() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "autostart paths must be absolute")); }
+    #[cfg(any(target_os="macos", windows))]
+    if [executable, config_text, state_text].iter().any(|value| value.chars().any(|c| c < '\u{20}' && !matches!(c, '\t' | '\r' | '\n'))) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "autostart XML cannot represent this path's control characters"));
+    }
+    let digest = crate::handoff::digest(&config)?; let id = &digest[..16]; let marker = format!("fileDRust config-sha256={digest}");
+    let _store = crate::session::Store::open(state)?;
+    let _lock = _store.lock(&crate::handoff::digest(&("autostart", config))?)?;
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0 { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "install a user Agent without root/sudo")); }
+    #[cfg(target_os = "linux")]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or(home_dir()?.join(".config"));
+        if !base.is_absolute() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "XDG_CONFIG_HOME must be absolute")); }
+        let directory = base.join("systemd/user"); create_dir_all(&directory)?;
+        let name = format!("fileDRust-{id}.service"); let path = directory.join(&name); validate_job_path(&path)?;
+        let exists = owned_job(&path, &marker)?;
+        let native = native_output(std::process::Command::new("systemctl").args(["--user", "show", &name, "--property=LoadState", "--property=FragmentPath"]))?;
+        let native = String::from_utf8(native).map_err(|_| io::Error::other("invalid systemd job description"))?;
+        let loaded = !native.lines().any(|line| line == "LoadState=not-found");
+        if loaded && (!exists || !native.lines().any(|line| line.strip_prefix("FragmentPath=").is_some_and(|fragment| Path::new(fragment) == path))) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "loaded autostart name belongs to another job"));
+        }
+        if remove {
+            if !exists { return Err(io::Error::new(io::ErrorKind::NotFound, "autostart job is not installed")); }
+            if loaded { native_output(std::process::Command::new("systemctl").args(["--user", "disable", "--now", &name]))?; }
+            std::fs::remove_file(&path)?; sync_directory(&directory)?;
+            native_output(std::process::Command::new("systemctl").args(["--user", "daemon-reload"]))?;
+        } else {
+            let args = [executable, "--config", config_text, "agent", "run"].map(|arg| systemd_quote(arg).replace('$', "$$")).join(" ");
+            let content = format!("# {marker}\n[Unit]\nDescription=fileDRust Handoff\n[Service]\nType=simple\nExecStart={args}\nWorkingDirectory={}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=10\n[Install]\nWantedBy=default.target\n", systemd_quote(state_text));
+            crate::storage::write_bytes(&path, content.as_bytes()).map_err(io::Error::from)?;
+            native_output(std::process::Command::new("systemctl").args(["--user", "daemon-reload"]))?;
+            native_output(std::process::Command::new("systemctl").args(["--user", "enable", "--now", &name]))?;
+            if exists { native_output(std::process::Command::new("systemctl").args(["--user", "restart", &name]))?; }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let directory = home_dir()?.join("Library/LaunchAgents"); create_dir_all(&directory)?;
+        let name = format!("io.github.DocRAID.fileDRust.{id}"); let path = directory.join(format!("{name}.plist")); validate_job_path(&path)?;
+        let exists = owned_job(&path, &marker)?; let domain = format!("gui/{}", unsafe { libc::geteuid() });
+        let listing = native_output(std::process::Command::new("launchctl").arg("list"))?;
+        let listing = String::from_utf8(listing).map_err(|_| io::Error::other("invalid launchctl job listing"))?;
+        let loaded = listing.lines().any(|line| line.splitn(3, '\t').nth(2).is_some_and(|label| label.trim() == name));
+        if loaded {
+            let native = native_output(std::process::Command::new("launchctl").arg("print").arg(format!("{domain}/{name}")))?;
+            let native = String::from_utf8(native).map_err(|_| io::Error::other("invalid launchctl job description"))?;
+            if !exists || !native.lines().any(|line| line.trim().strip_prefix("path = ").is_some_and(|native| Path::new(native) == path)) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "loaded autostart label belongs to another job"));
+            }
+        }
+        if remove {
+            if !exists { return Err(io::Error::new(io::ErrorKind::NotFound, "autostart job is not installed")); }
+            if loaded { native_output(std::process::Command::new("launchctl").arg("bootout").arg(&domain).arg(&path))?; }
+            std::fs::remove_file(&path)?; sync_directory(&directory)?;
+        } else {
+            let args = [executable, "--config", config_text, "agent", "run"].map(|arg| format!("<string>{}</string>", xml(arg))).join("");
+            let content = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>{name}</string><key>Comment</key><string>{marker}</string><key>ProgramArguments</key><array>{args}</array><key>WorkingDirectory</key><string>{}</string><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>", xml(state_text), xml(&format!("{state_text}/agent.stdout.log")), xml(&format!("{state_text}/agent.stderr.log")));
+            if loaded { native_output(std::process::Command::new("launchctl").arg("bootout").arg(&domain).arg(&path))?; }
+            crate::storage::write_bytes(&path, content.as_bytes()).map_err(io::Error::from)?;
+            native_output(std::process::Command::new("launchctl").arg("bootstrap").arg(&domain).arg(&path))?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let name = format!("fileDRust-{id}"); let user = private_windows::user_sid()?;
+        let listing = native_output(std::process::Command::new("schtasks").args(["/Query", "/FO", "CSV", "/NH"]))?;
+        let needle = format!("\"\\{name}\",");
+        let wide: Vec<u8> = needle.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let exists = listing.windows(needle.len()).any(|part| part == needle.as_bytes()) || listing.windows(wide.len()).any(|part| part == wide);
+        if exists {
+            let previous = native_output(std::process::Command::new("schtasks").args(["/Query", "/TN", &name, "/XML"]))?;
+            let wide: Vec<u8> = marker.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            if !previous.windows(marker.len()).any(|part| part == marker.as_bytes()) && !previous.windows(wide.len()).any(|part| part == wide) { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "autostart task belongs to another configuration")); }
+        }
+        if remove {
+            if !exists { return Err(io::Error::new(io::ErrorKind::NotFound, "autostart job is not installed")); }
+            native_output(std::process::Command::new("schtasks").args(["/End", "/TN", &name]))?;
+            native_output(std::process::Command::new("schtasks").args(["/Delete", "/TN", &name, "/F"]))?;
+        } else {
+            let args = ["--config", config_text, "agent", "run"].map(windows_argument).join(" ");
+            let content = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>{marker}</Description></RegistrationInfo><Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers><Principals><Principal id=\"Author\"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings><Actions Context=\"Author\"><Exec><Command>{}</Command><Arguments>{}</Arguments><WorkingDirectory>{}</WorkingDirectory></Exec></Actions></Task>", xml(executable), xml(&args), xml(state_text));
+            let path = state.join("autostart.xml"); if path.exists() { owned_job(&path, &marker)?; }
+            crate::storage::write_bytes(&path, content.as_bytes()).map_err(io::Error::from)?;
+            let mut command = std::process::Command::new("schtasks"); command.args(["/Create", "/TN", &name, "/XML"]).arg(&path); if exists { command.arg("/F"); } native_output(&mut command)?;
+            native_output(std::process::Command::new("schtasks").args(["/Run", "/TN", &name]))?;
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    return Err(io::Error::new(io::ErrorKind::Unsupported, "user autostart is not supported on this OS"));
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +426,45 @@ mod tests {
         create_dir(&root.join("new")).unwrap();
         assert!(root.join("new").is_dir());
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn autostart_collision_preserves_unowned_job() {
+        let root = std::env::temp_dir().join(format!("filedrust-autostart-{}", std::process::id())); std::fs::create_dir(&root).unwrap();
+        let path = root.join("other.service"); std::fs::write(&path, b"unrelated user job").unwrap();
+        assert_eq!(owned_job(&path, "fileDRust config-sha256=unrelated").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&path).unwrap(), b"unrelated user job"); std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn native_systemd_parser_accepts_quoted_paths() {
+        let root = std::env::temp_dir().join(format!("filedrust-systemd-{}", std::process::id())); std::fs::create_dir(&root).unwrap();
+        let path = root.join("fileDRust-test.service");
+        let args = ["/usr/bin/true", "--config", "/tmp/한 글%$\"file\n.toml", "agent", "run"].map(|arg| systemd_quote(arg).replace('$', "$$")).join(" ");
+        std::fs::write(&path, format!("[Service]\nExecStart={args}\n")).unwrap();
+        let result = std::process::Command::new("systemd-analyze").args(["--user", "--man=no", "verify"]).arg(&path).output().expect("native systemd-analyze required");
+        std::fs::remove_dir_all(root).unwrap(); assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_parser_preserves_argument_boundaries() {
+        use std::ptr::null_mut;
+        #[link(name="shell32")] extern "system" { fn CommandLineToArgvW(command: *const u16, count: *mut i32) -> *mut *mut u16; }
+        for value in ["C:\\path with space\\", "quote\"inside", "한글 & %PATH%"] {
+            let command: Vec<u16> = format!("dummy.exe {}", windows_argument(value)).encode_utf16().chain(Some(0)).collect();
+            unsafe { let mut count = 0; let args = CommandLineToArgvW(command.as_ptr(), &mut count); assert!(args != null_mut()); assert_eq!(count, 2);
+                let arg = *args.add(1); let mut len = 0; while *arg.add(len) != 0 { len += 1; } let decoded = String::from_utf16(std::slice::from_raw_parts(arg, len)).unwrap();
+                windows_sys::Win32::Foundation::LocalFree(args.cast()); assert_eq!(decoded, value); }
+        }
+    }
+    #[cfg(target_os="macos")]
+    #[test]
+    fn native_plist_parser_preserves_program_arguments() {
+        let args = ["/Applications/file DRust", "--config", "/tmp/한글<&'\" \r.toml", "agent", "run"];
+        let path = std::env::temp_dir().join(format!("filedrust-plist-{}.plist", std::process::id()));
+        let body = args.map(|arg| format!("<string>{}</string>", xml(arg))).join("");
+        std::fs::write(&path, format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><array>{body}</array></plist>")).unwrap();
+        let result = std::process::Command::new("plutil").args(["-convert", "json", "-o", "-"]).arg(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap(); assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(serde_json::from_slice::<Vec<String>>(&result.stdout).unwrap(), args);
     }
 }

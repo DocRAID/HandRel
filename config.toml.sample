@@ -36,6 +36,11 @@ reconnect_interval = "30s"     # 1 second to 1 hour; default 30 seconds.
 # Status is a cached last observation, not a claim that the peer is currently online.
 # State directories/files are private (Unix 0700/0600; Windows current-user + SYSTEM DACL).
 # Cancellation is a separate durable marker and survives later session-state publication.
+# `handoff dev --wait` / `pull dev --wait` accept a durable reservation, not verified completion.
+# No implicit expiration; cancel explicitly. A first Baseline still stops for exact digest approval.
+# `agent install` / `agent uninstall` manage only this canonical config's user-login job.
+# Linux systemd --user, macOS LaunchAgent, Windows current-user logon task (LeastPrivilege).
+# No root/SYSTEM service, remote boot or permanent power-setting changes; keep the waiting Source awake.
 
 [peers.pc-b]
 connect = true                # Exactly one PC connects; independent of Push/Pull data direction.

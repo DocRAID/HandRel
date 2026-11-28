@@ -121,3 +121,30 @@ fn absent_agent_retains_cancellable_request_without_claiming_completion() {
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap(); assert_eq!(result["state"], "CANCEL_REQUESTED");
     assert!(!fixture.0.join(format!("state/sessions/{id}.json")).exists()); assert!(!fixture.0.join("work").exists());
 }
+
+#[test]
+fn wait_accepts_durable_reservation_without_an_agent_or_claiming_completion() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["handoff", "dev", "--wait", "--json"]); assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap(); assert_eq!(result["state"], "WAITING_FOR_PEER");
+    let id = result["session_id"].as_str().unwrap();
+    let request: serde_json::Value = serde_json::from_slice(&fs::read(fixture.0.join(format!("state/requests/{id}.json"))).unwrap()).unwrap();
+    assert_eq!(request["wait"], true); assert_eq!(request["source"], "a"); assert_eq!(request["target"], "b");
+    let output = fixture.run(&["sessions", "--json"]); let sessions: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap(); assert_eq!(sessions[0]["state"], "WAITING_FOR_PEER");
+    assert!(!fixture.0.join("work").exists());
+}
+
+#[cfg(target_os="linux")]
+#[test]
+fn autostart_cli_refuses_to_replace_or_remove_an_unowned_user_job() {
+    use sha2::Digest;
+    let fixture = Fixture::new(); let config = fs::canonicalize(fixture.0.join("config.toml")).unwrap();
+    let digest = format!("{:x}", sha2::Sha256::digest(serde_json::to_vec(&config).unwrap()));
+    let xdg = fixture.0.join("xdg"); let directory = xdg.join("systemd/user"); fs::create_dir_all(&directory).unwrap();
+    let path = directory.join(format!("fileDRust-{}.service", &digest[..16])); fs::write(&path, b"foreign user job").unwrap();
+    for action in ["install", "uninstall"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fileDRust")).args(["agent", action]).env("XDG_CONFIG_HOME", &xdg).current_dir(&fixture.0).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(fs::read(&path).unwrap(), b"foreign user job"); assert!(!fixture.0.join("work").exists());
+    }
+}

@@ -96,3 +96,23 @@ impl Lab {
     pub fn logs(&self) -> String { ["sshd.log", "agent-a.log", "agent-b.log", "cli.err"].iter().map(|name| format!("{name}: {}", fs::read_to_string(self.root.join(name)).unwrap_or_default())).collect::<Vec<_>>().join("\n") }
 }
 impl Drop for Lab { fn drop(&mut self) { let _ = self._sshd.0.kill(); let _ = self._sshd.0.wait(); let _ = fs::remove_dir_all(&self.root); } }
+
+impl Lab {
+    pub fn wait_session(&self, device: &str, id: &str, state: &str) -> serde_json::Value {
+        let path = self.root.join(format!("state-{device}/sessions/{id}.json"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    if value["state"] == state && (state != "COMPLETED" || value["completion_confirmed"] == true) { return value; }
+                    assert!(!matches!(value["state"].as_str(), Some("FAILED" | "CONFLICT")), "{value}; {}", self.logs());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                Err(error) => panic!("session read: {error}"),
+            }
+            assert!(Instant::now() < deadline, "session {id} never reached {state}; {}", self.logs());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}

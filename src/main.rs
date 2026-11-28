@@ -75,12 +75,13 @@ enum Commands {
     Cancel { session_id: String },
     Agent { #[command(subcommand)] command: AgentCommand },
     Push { profile: String, #[arg(long)] to: Option<String>, #[arg(long)] approve_initial: Option<String> },
-    Pull { profile: String, #[arg(long)] from: Option<String>, #[arg(long)] approve_initial: Option<String> },
+    Pull { profile: String, #[arg(long)] from: Option<String>, #[arg(long)] approve_initial: Option<String>, #[arg(long)] wait: bool },
+    Handoff { profile: String, #[arg(long)] to: Option<String>, #[arg(long)] approve_initial: Option<String>, #[arg(long)] wait: bool },
     Verify { profile: String },
 }
 
 #[derive(Subcommand, Debug)]
-enum AgentCommand { Run, Serve { #[arg(long)] peer: String } }
+enum AgentCommand { Run, Serve { #[arg(long)] peer: String }, Install, Uninstall }
 
 fn resolve_backup(
     source: Option<PathBuf>,
@@ -137,19 +138,26 @@ fn run() -> io::Result<u8> {
     trace!("{:?}", &cli);
 
     let is_pull = matches!(&cli.command, Commands::Pull { .. });
+    let scheduled = matches!(&cli.command, Commands::Pull { wait: true, .. } | Commands::Handoff { wait: true, .. });
     match cli.command {
         Commands::Agent { command: AgentCommand::Run } => {
             let config_path = fs::canonicalize(&config_path)?; agent::interrupt_handler()?;
             agent::run(&configure::get_handoff_config(&config_path)?, &config_path)?;
         }
+        Commands::Agent { command: command @ (AgentCommand::Install | AgentCommand::Uninstall) } => {
+            let config_path = fs::canonicalize(&config_path)?; let config = configure::get_handoff_config(&config_path)?;
+            platform::autostart(&config_path, &config.agent.state_dir, matches!(command, AgentCommand::Uninstall))?;
+            if cli.json { println!("{}", serde_json::json!({"autostart": if matches!(command, AgentCommand::Uninstall) { "removed" } else { "installed" }, "config":config_path})); }
+            else { println!("User-login autostart {}", if matches!(command, AgentCommand::Uninstall) { "removed" } else { "installed" }); }
+        }
         Commands::Agent { command: AgentCommand::Serve { .. } } => unreachable!(),
-        Commands::Push { profile, to, approve_initial } | Commands::Pull { profile, from: to, approve_initial } => {
+        Commands::Push { profile, to, approve_initial } | Commands::Pull { profile, from: to, approve_initial, .. } | Commands::Handoff { profile, to, approve_initial, .. } => {
             let config_path = fs::canonicalize(&config_path)?; agent::interrupt_handler()?;
-            return agent::submit(&configure::get_handoff_config(&config_path)?, &config_path, &profile, to.as_deref(), is_pull, false, approve_initial, cli.json);
+            return agent::submit(&configure::get_handoff_config(&config_path)?, &config_path, &profile, to.as_deref(), is_pull, false, approve_initial, scheduled, cli.json);
         }
         Commands::Verify { profile } => {
             let config_path = fs::canonicalize(&config_path)?; agent::interrupt_handler()?;
-            return agent::submit(&configure::get_handoff_config(&config_path)?, &config_path, &profile, None, false, true, None, cli.json);
+            return agent::submit(&configure::get_handoff_config(&config_path)?, &config_path, &profile, None, false, true, None, false, cli.json);
         }
         Commands::Backup { source, targets } => {
             let config = match get_config(&config_path) {

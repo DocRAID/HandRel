@@ -234,7 +234,7 @@ struct Incoming { header: protocol::ManifestHeader, manifest: handoff::Manifest,
 pub struct Engine<'a> {
     config: &'a HandoffConfig, config_path: &'a Path, store: &'a Store, peer: &'a str,
     pub request: session::Request, pub session: session::Session, pub key: String,
-    _lock: session::Lock, modes: bool, scan: Option<Scan>, incoming: Option<Incoming>,
+    _lock: session::Lock, _session_lock: session::Lock, modes: bool, scan: Option<Scan>, incoming: Option<Incoming>,
     plan: Option<handoff::Plan>, target: Option<handoff::TargetTransaction>,
     reader: Option<(String, String, File, u64)>,
 }
@@ -252,6 +252,7 @@ impl<'a> Engine<'a> {
         let fingerprint = negotiated.fingerprints.get(&request.profile).ok_or_else(|| handoff::failure(2, "profile was not negotiated"))?.clone();
         let key = handoff::baseline_key(&request.source, &request.target, &fingerprint)?;
         let lock = store.lock(&key)?;
+        let session_lock = store.lock(&handoff::digest(&("session", &request.session_id))?)?;
         store.cleanup_temporary("baselines", &key)?;
         store.cleanup_temporary("sessions", &request.session_id)?;
         request.peer = peer.into();
@@ -284,7 +285,7 @@ impl<'a> Engine<'a> {
             store.transition(&mut saved, State::Connected, None)?;
         }
         let _ = profile;
-        Ok(Self { config, config_path, store, peer, request, session: saved, key, _lock: lock, modes: negotiated.unix_mode,
+        Ok(Self { config, config_path, store, peer, request, session: saved, key, _lock: lock, _session_lock: session_lock, modes: negotiated.unix_mode,
             scan: None, incoming: None, plan: None, target: None, reader: None })
     }
     fn source(&self) -> bool { self.session.source == self.config.device.name }
@@ -658,7 +659,14 @@ impl<'a> Engine<'a> {
             Body::Confirm { binding, source_result } => self.confirm(binding, *source_result),
             Body::AbortAttempt { binding, finished } => self.abort(binding, *finished),
             Body::Status {} => self.info().map(|session| Body::SessionInfo { session }),
-            Body::Cancel {} => { self.store.cancel(&self.session.session_id)?; Ok(Body::Cancelled {}) }
+            Body::Cancel {} => {
+                self.store.cancel(&self.session.session_id)?;
+                if self.session.plan_id.is_none() && self.session.receiver_receipt.is_none() && self.session.source_ack.is_none() && self.active()?.is_none() {
+                    self.session.cancel_generation = self.store.cancel_generation(&self.session.session_id)?; self.session.result_code = Some(5); self.session.completion_confirmed = true;
+                    self.store.transition(&mut self.session, session::State::Cancelled, Some("cancellation confirmed before preparation".into()))?;
+                }
+                Ok(Body::Cancelled {})
+            }
             _ => Err(handoff::failure(2, "message is not an allowed request for the active session")),
         };
         if let Err(error) = &result { if let Err(persist) = self.fail(error) { return Err(io::Error::other(format!("{error}; recording failure also failed: {persist}"))); } }
@@ -784,6 +792,7 @@ fn transfer_attempt<S: Read + Write>(engine: &mut Engine<'_>, rpc: &mut Rpc<S>, 
         cancel_pair(engine, rpc)?;
         if engine.session.plan_id.is_some() { abort_pair(engine, rpc)?; }
         engine.session.result_code = Some(5); engine.session.completion_confirmed = true;
+        engine.session.cancel_generation = engine.store.cancel_generation(&engine.session.session_id)?;
         engine.store.transition(&mut engine.session, session::State::Cancelled, Some("cancelled before transfer".into()))?;
         return Ok(5);
     }
@@ -941,23 +950,43 @@ fn pending(store: &Store, request: &session::Request) -> io::Result<bool> {
     }
     Ok(!session.state.terminal())
 }
+fn initialize_waiting(store: &Store, request: &session::Request) -> io::Result<()> {
+    if !request.wait || store.session(&request.session_id)?.is_some() { return Ok(()); }
+    let _lock = match store.lock(&handoff::digest(&("session", &request.session_id))?) {
+        Ok(lock) => lock, Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()), Err(error) => return Err(error),
+    };
+    if store.session(&request.session_id)?.is_some() { return Ok(()); }
+    store.cleanup_temporary("sessions", &request.session_id)?;
+    let mut saved = session::Session::new(request)?; store.save_session(&saved)?;
+    store.transition(&mut saved, session::State::WaitingForPeer, None)
+}
+fn restart_delay(now: u64, next: Option<u64>, interval: Duration) -> Duration {
+    Duration::from_secs(next.unwrap_or(now).saturating_sub(now).min(interval.as_secs()))
+}
 pub fn run(config: &HandoffConfig, config_path: &Path) -> io::Result<()> {
     let store = Store::open(&config.agent.state_dir)?; let _agent = store.lock("agent")?;
     let interval = config.agent.reconnect_delay()?;
     let mut blocked = BTreeMap::<String, String>::new();
+    let mut restart_deadlines = BTreeMap::new();
+    for saved in store.sessions()? {
+        if saved.state == session::State::RetryPending { restart_deadlines.insert(saved.session_id, Instant::now() + restart_delay(session::now(), saved.next_retry_at, interval)); }
+    }
     while !STOP.load(std::sync::atomic::Ordering::SeqCst) {
         for (peer, endpoint) in &config.peers {
-            if !endpoint.connect { continue; }
             let mut requests = Vec::new();
             for id in store.ids("requests")? {
                 let request = store.request(&id)?.ok_or_else(|| invalid("request disappeared"))?;
+                if restart_deadlines.get(&id).is_some_and(|deadline| *deadline > Instant::now()) { continue; }
+                restart_deadlines.remove(&id);
                 if config.profiles.get(&request.profile).is_some_and(|profile| &profile.peer == peer) && pending(&store, &request)? {
+                    initialize_waiting(&store, &request)?;
                     let priority = store.session(&id)?.map_or(1, |saved| u8::from(matches!(saved.state, session::State::Created | session::State::WaitingForPeer)));
                     requests.push((priority, request.created_at, request));
                 }
             }
             requests.sort_by_key(|(priority, created, _)| (*priority, *created));
             let mut requests: Vec<_> = requests.into_iter().map(|(_, _, request)| request).collect();
+            if !endpoint.connect { continue; }
             let result = (|| -> io::Result<()> {
                 if let Some(message) = blocked.get(peer) { return Err(handoff::failure(2, message.clone())); }
                 let mut rpc = connect_peer(config, peer).map_err(|error| {
@@ -990,9 +1019,11 @@ pub fn run(config: &HandoffConfig, config_path: &Path) -> io::Result<()> {
                 if handoff::error_code(&error) == 2 { blocked.insert(peer.clone(), error.to_string()); }
                 for request in requests {
                     let mut saved = match store.session(&request.session_id)? { Some(saved) => saved, None => session::Session::new(&request)? };
-                    if !matches!(saved.state, session::State::Created | session::State::WaitingForPeer | session::State::RetryPending) { continue; }
-                    saved.result_code = Some(handoff::error_code(&error)); store.save_session(&saved)?;
-                    let state = if request.wait && handoff::retryable(&error) { session::State::WaitingForPeer } else { session::State::Failed };
+                    if saved.state.terminal() && !pending(&store, &request)? { continue; }
+                    let retry = handoff::retryable(&error); saved.result_code = Some(handoff::error_code(&error));
+                    saved.next_retry_at = retry.then(|| session::now() + interval.as_secs()); store.save_session(&saved)?;
+                    let state = if !retry { session::State::Failed } else if saved.state == session::State::CancelRequested { session::State::CancelRequested }
+                        else if saved.profile_fingerprint.is_some() { session::State::RetryPending } else if request.wait { session::State::WaitingForPeer } else { session::State::Failed };
                     store.transition(&mut saved, state, Some(error.to_string()))?;
                 }
             }
@@ -1003,19 +1034,24 @@ pub fn run(config: &HandoffConfig, config_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn submit(config: &HandoffConfig, config_path: &Path, profile_name: &str, selected_peer: Option<&str>, pull: bool, verify_only: bool, approval: Option<String>, json: bool) -> io::Result<u8> {
+pub fn submit(config: &HandoffConfig, config_path: &Path, profile_name: &str, selected_peer: Option<&str>, pull: bool, verify_only: bool, approval: Option<String>, wait: bool, json: bool) -> io::Result<u8> {
     let profile = config.profiles.get(profile_name).ok_or_else(|| handoff::failure(2, "unknown profile"))?;
     if selected_peer.is_some_and(|peer| peer != profile.peer) || approval.as_deref().is_some_and(|id| !handoff::is_digest(id)) { return Err(handoff::failure(2, "peer override or initial approval digest is invalid")); }
     let store = Store::open(&config.agent.state_dir)?;
     let local = &config.device.name; let peer = &profile.peer;
     let request = session::Request { schema_version: 1, session_id: store.new_id(local)?, requester: local.clone(), connector: if config.peers[peer].connect { local.clone() } else { peer.clone() },
         source: if pull { peer.clone() } else { local.clone() }, target: if pull { local.clone() } else { peer.clone() }, peer: peer.clone(), profile: profile_name.into(), created_at: session::now(),
-        shutdown_requested: false, approve_initial: approval, wait: false, verify_only };
+        shutdown_requested: false, approve_initial: approval, wait, verify_only };
     store.submit(&request)?;
-    if require_agent(&store).is_err() {
-        let mut result = session::Session::new(&request)?; result.last_error = Some(format!("AgentUnavailable: run agent run --config {}; request is durable but not completed", config_path.display()));
-        print_result(&result, json)?; return Ok(1);
+    let availability = require_agent(&store);
+    if let Err(error) = &availability { if error.kind() != io::ErrorKind::NotConnected { return Err(availability.unwrap_err()); } }
+    if wait || availability.is_err() {
+        let mut result = session::Session::new(&request)?;
+        if wait { result.state = session::State::WaitingForPeer; }
+        if availability.is_err() { result.last_error = Some(format!("AgentUnavailable: run agent run --config {}; request is durable but not completed", config_path.display())); }
+        print_result(&result, json)?; return Ok(if wait { 0 } else { 1 });
     }
+    let dispatch_deadline = Instant::now() + config.agent.reconnect_delay()? + Duration::from_secs(30);
     loop {
         if STOP.load(std::sync::atomic::Ordering::SeqCst) {
             match store.cancel(&request.session_id) { Ok(session) => print_result(&session, json)?, Err(error) => eprintln!("Cancel not confirmed: {error}") }
@@ -1025,6 +1061,10 @@ pub fn submit(config: &HandoffConfig, config_path: &Path, profile_name: &str, se
             if (session.state.terminal() && (session.state != session::State::Completed || session.completion_confirmed)) || session.state == session::State::RetryPending {
                 print_result(&session, json)?; return Ok(session.exit_code());
             }
+        }
+        if Instant::now() >= dispatch_deadline && store.session(&request.session_id)?.is_none_or(|saved| matches!(saved.state, session::State::Created | session::State::WaitingForPeer)) {
+            let mut result = store.cancel(&request.session_id)?; result.last_error = Some("Connector did not claim request before deadline; cancellation requested, not confirmed".into());
+            print_result(&result, json)?; return Ok(1);
         }
         if let Err(error) = require_agent(&store) {
             eprintln!("{}: {error}; request remains durable, not completed", request.session_id); return Ok(1);
@@ -1205,5 +1245,25 @@ remote_path = "./{peer}"
             assert_eq!(fs::read(fixture.0.join("b/file")).unwrap(), b"old");
             assert_ne!(store.session(&engine.session.session_id).unwrap().unwrap().state, session::State::Completed);
         }
+    }
+    #[test]
+    fn scheduled_request_is_durable_waiting_and_clock_jump_cannot_extend_retry_interval() {
+        let fixture = Fixture::new(); let (config, _) = fixture.config("a", "b", true); let store = Store::open(&config.agent.state_dir).unwrap();
+        let mut request = request(&store, false, None); request.wait = true; store.submit(&request).unwrap(); initialize_waiting(&store, &request).unwrap();
+        let reopened = Store::existing(&config.agent.state_dir).unwrap().unwrap(); let saved = reopened.session(&request.session_id).unwrap().unwrap();
+        assert_eq!(saved.state, session::State::WaitingForPeer); assert_eq!((saved.source.as_str(), saved.target.as_str()), ("a", "b"));
+        assert_eq!(restart_delay(100, Some(90), Duration::from_secs(30)), Duration::ZERO);
+        assert_eq!(restart_delay(100, Some(u64::MAX), Duration::from_secs(30)), Duration::from_secs(30));
+        assert!(!fixture.0.join("a").exists()); assert!(!fixture.0.join("b").exists());
+    }
+    #[test]
+    fn cancelled_offline_request_finishes_on_both_peers_without_scanning_or_retrying() {
+        let fixture = Fixture::new(); fs::create_dir(fixture.0.join("a")).unwrap(); fs::write(fixture.0.join("a/keep"), b"keep").unwrap();
+        let (a, _) = fixture.config("a", "b", true); let store = Store::open(&a.agent.state_dir).unwrap();
+        let request = request(&store, false, None); store.submit(&request).unwrap(); store.cancel(&request.session_id).unwrap();
+        assert_eq!(transfer(&fixture, &request).unwrap(), 5);
+        let (b, _) = fixture.config("b", "a", false); let target = Store::open(&b.agent.state_dir).unwrap();
+        for store in [&store, &target] { assert_eq!(store.session(&request.session_id).unwrap().unwrap().state, session::State::Cancelled); assert!(!pending(store, &request).unwrap()); }
+        assert_eq!(fs::read(fixture.0.join("a/keep")).unwrap(), b"keep"); assert!(!fixture.0.join("b").exists());
     }
 }

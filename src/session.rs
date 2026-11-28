@@ -374,7 +374,7 @@ impl Store {
         self.write("sessions", &session.session_id, session)
     }
     pub fn transition(&self, session: &mut Session, state: State, error: Option<String>) -> io::Result<()> {
-        if session.state == state { return self.save_session(session); }
+        if session.state == state { session.last_error = error; return self.save_session(session); }
         let mut next = session.clone(); next.state = state; next.last_error = error;
         let message = format!("{} {}→{} {} bytes={} changed={} deleted={} conflicts={}{}", next.session_id, next.source, next.target, state.label(),
             next.bytes, next.changed, next.deleted, next.conflicts, next.last_error.as_ref().map(|err| format!(" cause={err}")).unwrap_or_default());

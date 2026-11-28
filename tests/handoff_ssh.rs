@@ -34,3 +34,24 @@ fn verified_push_pull_with_either_connector() {
         assert_eq!(baselines("a"), baselines("b"));
     }
 }
+
+#[test]
+#[ignore = "requires system sshd, ssh-keygen and public-key login for the native user"]
+fn offline_reservation_survives_source_restart_and_target_return() {
+    for connector in ["a", "b"] {
+        let lab = Lab::new(connector); fs::create_dir(lab.root.join("a")).unwrap();
+        fs::write(lab.root.join("a/file"), b"before").unwrap(); fs::write(lab.root.join("a/tracked"), b"tracked").unwrap();
+        let mut a = lab.agent("a"); let b = lab.agent("b");
+        let (_, initial) = lab.cli("a", &["push", "dev"]);
+        let digest = initial["error"].as_str().unwrap().split_whitespace().last().unwrap().to_owned();
+        let (code, result) = lab.cli("a", &["push", "dev", "--approve-initial", &digest]); assert_eq!(code, 0, "{result}; {}", lab.logs());
+        drop(b);
+        fs::write(lab.root.join("a/file"), b"after").unwrap(); fs::remove_file(lab.root.join("a/tracked")).unwrap(); fs::create_dir(lab.root.join("a/empty")).unwrap();
+        let (code, queued) = lab.cli("a", &["handoff", "dev", "--wait"]); assert_eq!(code, 0); assert_eq!(queued["state"], "WAITING_FOR_PEER");
+        let id = queued["session_id"].as_str().unwrap(); lab.wait_session("a", id, "WAITING_FOR_PEER");
+        assert!(a.0.try_wait().unwrap().is_none()); assert_eq!(fs::read(lab.root.join("b/file")).unwrap(), b"before");
+        drop(a); let _a = lab.agent("a"); let _b = lab.agent("b");
+        lab.wait_session("a", id, "COMPLETED"); lab.wait_session("b", id, "COMPLETED");
+        assert_eq!(fs::read(lab.root.join("b/file")).unwrap(), b"after"); assert!(!lab.root.join("b/tracked").exists()); assert!(lab.root.join("b/empty").is_dir());
+    }
+}
