@@ -42,6 +42,14 @@ fn connection_error(kind: ConnectErrorKind, message: impl std::fmt::Display) -> 
     ConnectError { kind, message: message.to_string() }
 }
 
+pub(crate) fn configuration_error(message: &str) -> ConnectError {
+    connection_error(ConnectErrorKind::Configuration, message)
+}
+
+pub(crate) fn protocol_error(error: ssh2::Error) -> ConnectError {
+    connection_error(ConnectErrorKind::Protocol, error)
+}
+
 pub fn connect(endpoint: SshEndpoint<'_>) -> Result<Session, ConnectError> {
     use ConnectErrorKind::*;
     if endpoint.host.is_empty() || endpoint.host.contains('\0') || endpoint.user.is_empty()

@@ -10,6 +10,8 @@ mod storage;
 mod ssh;
 mod handoff;
 mod session;
+mod protocol;
+mod agent;
 
 use crate::configure::{get_config, BackupConfig};
 use crate::local_recovery::{perform_backup, perform_restore};

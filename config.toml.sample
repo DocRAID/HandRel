@@ -44,6 +44,11 @@ port = 22
 user = "alice"
 ssh_key = "~/.ssh/filedrust_pc_b" # Dedicated unencrypted key, not a general unrestricted shell key.
 known_hosts = "~/.ssh/known_hosts"
+# The listener uses the system OpenSSH server and a dedicated server-owned forced command:
+# restrict,command="<absolute fileDRust> --config <absolute config> agent serve --peer pc-a" <public key>
+# Install with the native sshd argument quoting for that OS; deny forwarding, PTY and arbitrary shell.
+# Do not retain an unrestricted authorized_keys entry for this same key.
+# Windows OpenSSH binding must not rely on ExposeAuthInfo, AcceptEnv or AuthorizedKeysCommand.
 
 [profiles.dev]
 peer = "pc-b"

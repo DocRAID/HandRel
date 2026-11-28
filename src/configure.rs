@@ -418,7 +418,7 @@ fn lexical_absolute(path: &Path) -> io::Result<PathBuf> {
     Ok(result)
 }
 
-fn resolve_local_path(base: &Path, path: &Path, directory: bool) -> io::Result<PathBuf> {
+pub(crate) fn resolve_local_path(base: &Path, path: &Path, directory: bool) -> io::Result<PathBuf> {
     if path.as_os_str().is_empty() {
         return Err(config_error("local paths must not be empty"));
     }
