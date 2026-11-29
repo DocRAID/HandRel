@@ -12,7 +12,7 @@ use std::time::Instant;
 use std::{fs, io};
 
 const BACKUP_JOB_BATCH: usize = 32;
-const MANIFEST_NAME: &str = ".filedrust-manifest.json";
+const MANIFEST_NAME: &str = ".handrel-manifest.json";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize)]
@@ -264,7 +264,7 @@ impl StagedBackups {
             crate::platform::create_dir_all(target)?;
             loop {
                 let generation = target.join(format!(
-                    ".filedrust-generation-{}-{}",
+                    ".handrel-generation-{}-{}",
                     std::process::id(),
                     NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
                 ));
@@ -452,7 +452,7 @@ impl TemporaryFile {
             .ok_or_else(|| invalid("destination has no parent"))?;
         loop {
             let path = parent.join(format!(
-                ".filedrust-{}-{}.tmp",
+                ".handrel-{}-{}.tmp",
                 std::process::id(),
                 NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
             ));
@@ -560,7 +560,7 @@ mod tests {
         fn new() -> Self {
             loop {
                 let path = std::env::temp_dir().join(format!(
-                    "filedrust-recovery-{}-{}",
+                    "handrel-recovery-{}-{}",
                     std::process::id(),
                     NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
                 ));
@@ -634,7 +634,7 @@ mod tests {
         let backup = fixture.path("backup");
         let restored = fixture.path("restored");
         fs::create_dir(&backup).unwrap();
-        for path in ["../outside", "/absolute", ".filedrust-manifest.json"] {
+        for path in ["../outside", "/absolute", ".handrel-manifest.json"] {
             let manifest = Manifest {
                 files: vec![ManifestFile {
                     path: path.into(),

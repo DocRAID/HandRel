@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 const TEST_NAME: &str =
     "remote_sync::ssh_recovery_test::interrupted_upload_replays_durable_queue";
-const CHILD_ENV: &str = "FILEDRUST_SSH_RECOVERY_CHILD";
+const CHILD_ENV: &str = "HANDREL_SSH_RECOVERY_CHILD";
 #[path = "../tests/support/process.rs"]
 mod process;
 use process::OpenSsh;
@@ -89,7 +89,7 @@ impl InterruptedProxy {
                     upstream.write_all(&buffer[..count])?;
                     for entry in fs::read_dir(&remote_dir)? {
                         let entry = entry?;
-                        if entry.file_name().to_string_lossy().starts_with("payload.filedrust-") {
+                        if entry.file_name().to_string_lossy().starts_with("payload.handrel-") {
                             let length = entry.metadata()?.len();
                             if length > 0 {
                                 return Ok(length);
@@ -256,7 +256,7 @@ fn run_recovery(root: &Path) {
     assert!(partial > 0 && partial < payload.len() as u64, "interrupted bytes: {partial}");
     assert_eq!(fs::read(destination.join("payload")).unwrap(), old);
     assert_eq!(queue.lock().unwrap().front().unwrap().unwrap().action.path, local);
-    let journal = root.join(".filedrust-sync-queue.json");
+    let journal = root.join(".handrel-sync-queue.json");
     let persisted: serde_json::Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
     assert_eq!(persisted["actions"].as_array().unwrap().len(), 1);
     eprintln!("real SSH interrupted at {partial} bytes; old destination and durable action preserved");

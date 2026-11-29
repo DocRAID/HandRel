@@ -175,7 +175,7 @@ impl RemoteSync {
         }
         let mut src = fs::File::open(local)?;
         let temporary = format!(
-            "{remote}.filedrust-{}-{}.tmp",
+            "{remote}.handrel-{}-{}.tmp",
             std::process::id(),
             UPLOAD_ID.fetch_add(1, Ordering::Relaxed)
         );
@@ -290,7 +290,7 @@ impl RemoteSync {
         })?;
         crate::platform::create_dir_all(parent)?;
         let temporary = parent.join(format!(
-            ".filedrust-download-{}-{}.tmp",
+            ".handrel-download-{}-{}.tmp",
             std::process::id(),
             UPLOAD_ID.fetch_add(1, Ordering::Relaxed)
         ));

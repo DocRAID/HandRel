@@ -1,6 +1,6 @@
 use std::{env, fs, path::PathBuf};
 
-const REQUIREMENT: &str = "fileDRust requires libssh2 >= 1.11.1 exporting libssh2_sftp_posix_rename_ex. Use bundled libssh2-sys 0.3.1: unset LIBSSH2_SYS_USE_PKG_CONFIG and disable external vcpkg discovery with VCPKGRS_DISABLE=1.";
+const REQUIREMENT: &str = "HandRel requires libssh2 >= 1.11.1 exporting libssh2_sftp_posix_rename_ex. Use bundled libssh2-sys 0.3.1: unset LIBSSH2_SYS_USE_PKG_CONFIG and disable external vcpkg discovery with VCPKGRS_DISABLE=1.";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");

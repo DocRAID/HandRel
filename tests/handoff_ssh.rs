@@ -109,7 +109,7 @@ fn partial_files_resume_after_either_agent_is_killed_with_either_connector() {
         for killed in ["a", "b"] {
             let (lab, mut agents) = seeded_fault(connector, "partial"); let data = vec![91; 256 * 1024];
             fs::write(lab.root.join("a/payload"), &data).unwrap(); let previous = baseline(&lab, "b"); let id = queue(&lab); lab.barrier();
-            let staging = lab.root.join(format!("b/.filedrust-handoff/{id}/1/staging/0"));
+            let staging = lab.root.join(format!("b/.handrel-handoff/{id}/1/staging/0"));
             let length = fs::metadata(&staging).unwrap().len(); assert!(length > 0 && length < data.len() as u64);
             assert_eq!(fs::read(lab.root.join("b/payload")).unwrap(), b"old"); assert_eq!(baseline(&lab, "b"), previous);
             drop(agents[usize::from(killed == "b")].take()); lab.resume(); agents[usize::from(killed == "b")] = Some(lab.agent(killed));
@@ -144,7 +144,7 @@ fn source_change_after_ack_commits_original_snapshot_without_rollback() {
         assert_eq!(source["state"], "FAILED"); assert_eq!(source["attempt"], 1);
         assert_eq!(fs::read(lab.root.join("b/payload")).unwrap(), data); assert_eq!(fs::read(lab.root.join("a/payload")).unwrap(), b"late Source edit");
         assert_eq!(baseline(&lab, "a"), baseline(&lab, "b")); assert_eq!(baseline(&lab, "a")["session_id"], id);
-        assert!(lab.root.join(format!("b/.filedrust-handoff/{id}/1/quarantine/0")).is_file());
+        assert!(lab.root.join(format!("b/.handrel-handoff/{id}/1/quarantine/0")).is_file());
     }
 }
 
@@ -171,7 +171,7 @@ fn corrupted_complete_stage_restores_applied_files_and_preserves_old_baseline() 
         fs::write(lab.root.join("a/other"), vec![11; 128 * 1024]).unwrap(); fs::write(lab.root.join("a/payload"), vec![17; 128 * 1024]).unwrap();
         let id = queue(&lab); lab.barrier();
         assert_eq!(fs::read(lab.root.join("b/other")).unwrap(), if connector == "a" { vec![11; 128 * 1024] } else { b"old-other".to_vec() });
-        let directory = lab.root.join(format!("b/.filedrust-handoff/{id}/1/staging"));
+        let directory = lab.root.join(format!("b/.handrel-handoff/{id}/1/staging"));
         let (staged, mut bytes) = fs::read_dir(directory).unwrap().map(|entry| entry.unwrap().path()).find_map(|path| { let bytes = fs::read(&path).unwrap(); (bytes.len() == 128 * 1024).then_some((path, bytes)) }).expect("a complete unpublished file");
         bytes[0] ^= 1; fs::write(&staged, bytes).unwrap();
         drop(agents[1].take()); lab.resume(); agents[1] = Some(lab.agent("b"));
@@ -194,7 +194,7 @@ fn concurrent_directory_writer_is_preserved_during_final_cleanup() {
         fs::remove_dir(lab.root.join("a/empty")).unwrap(); let id = queue(&lab); lab.barrier();
         assert!(!lab.root.join("b/empty").exists()); user_handle.write("late.txt", b"independent user contents").unwrap(); lab.resume();
         let saved = lab.wait_result("b", &id, 3); assert_eq!(saved["state"], "CONFLICT"); lab.wait_result(connector, &id, 3);
-        assert_eq!(fs::read(lab.root.join(format!("b/.filedrust-handoff/{id}/1/quarantine/0/late.txt"))).unwrap(), b"independent user contents");
+        assert_eq!(fs::read(lab.root.join(format!("b/.handrel-handoff/{id}/1/quarantine/0/late.txt"))).unwrap(), b"independent user contents");
         assert_eq!(baseline(&lab, "a"), baseline(&lab, "b")); drop(user_handle); drop(agents);
     }
 }
@@ -210,7 +210,7 @@ fn authenticated_hostile_messages_cannot_escape_scope_or_substitute_approval() {
     for mode in ["escape", "approval", "replay"] {
         let (_, queued) = lab.cli("a", &["pull", "dev", "--wait"]); let id = queued["session_id"].as_str().unwrap();
         let request: serde_json::Value = serde_json::from_slice(&fs::read(lab.root.join(format!("state-a/requests/{id}.json"))).unwrap()).unwrap();
-        let session = lab.ssh(); let mut channel = session.channel_session().unwrap(); channel.exec("fileDRust-agent-v1").unwrap();
+        let session = lab.ssh(); let mut channel = session.channel_session().unwrap(); channel.exec("handrel-agent-v1").unwrap();
         let envelope = |seq, body, bound| serde_json::json!({"version":1,"request_seq":seq,"session_id":if bound {Some(id)} else {None},"attempt":if bound {1} else {0},"body":body});
         let hello = serde_json::json!({"type":"hello","hello":{"device":"a","connect":true,"os":std::env::consts::OS,"unix_mode":cfg!(unix),"profiles":{"dev":{"peer":"b","roots":{"work":fs::canonicalize(lab.root.join("a")).unwrap()},"remote_paths":{"work":"./b"},"exclude":[],"conflict_policy":"abort","delete_policy":"tracked-only"}}}});
         assert_eq!(support::control(&mut channel, &envelope(1, hello, false))["body"]["type"], "hello");
@@ -231,7 +231,7 @@ fn authenticated_hostile_messages_cannot_escape_scope_or_substitute_approval() {
         channel.wait_close().unwrap();
     }
     for (tag, size) in [(9, 0u32), (1, 1024 * 1024 + 1)] {
-        let session = lab.ssh(); let mut channel = session.channel_session().unwrap(); channel.exec("fileDRust-agent-v1").unwrap();
+        let session = lab.ssh(); let mut channel = session.channel_session().unwrap(); channel.exec("handrel-agent-v1").unwrap();
         channel.write_all(&[tag]).unwrap(); channel.write_all(&size.to_be_bytes()).unwrap();
         let mut output = Vec::new(); channel.read_to_end(&mut output).unwrap(); assert!(output.is_empty());
     }
@@ -240,8 +240,8 @@ fn authenticated_hostile_messages_cannot_escape_scope_or_substitute_approval() {
     assert!(output.status.success()); assert!(lab.login(&rogue).is_err());
     let path = lab.root.join("authorized_keys"); let original = fs::read_to_string(&path).unwrap();
     fs::write(&path, original.replace("--peer a", "--peer unregistered")).unwrap();
-    let session = lab.ssh(); let mut channel = session.channel_session().unwrap(); channel.exec("fileDRust-agent-v1").unwrap();
+    let session = lab.ssh(); let mut channel = session.channel_session().unwrap(); channel.exec("handrel-agent-v1").unwrap();
     let mut output = Vec::new(); channel.read_to_end(&mut output).unwrap(); assert!(output.is_empty());
     assert_eq!(fs::read(lab.root.join("outside")).unwrap(), b"private sentinel"); assert_eq!(fs::read(lab.root.join("b/visible")).unwrap(), b"visible");
-    assert!(!lab.root.join("b/.filedrust-handoff").exists()); assert_eq!(fs::read_dir(lab.root.join("state-b/baselines")).unwrap().count(), 0);
+    assert!(!lab.root.join("b/.handrel-handoff").exists()); assert_eq!(fs::read_dir(lab.root.join("state-b/baselines")).unwrap().count(), 0);
 }

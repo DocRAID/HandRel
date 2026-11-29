@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub struct Process(pub Child);
 impl Drop for Process { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
 pub fn executable(name: &str) -> PathBuf {
-    if name == "sshd" { if let Some(path) = std::env::var_os("FILEDRUST_TEST_SSHD") { return fs::canonicalize(path).expect("FILEDRUST_TEST_SSHD must exist"); } }
+    if name == "sshd" { if let Some(path) = std::env::var_os("HANDREL_TEST_SSHD") { return fs::canonicalize(path).expect("HANDREL_TEST_SSHD must exist"); } }
     for directory in std::env::split_paths(&std::env::var_os("PATH").expect("test requires PATH")) {
         let path = directory.join(if cfg!(windows) { format!("{name}.exe") } else { name.into() });
         if path.is_file() { return if path.is_absolute() { path } else { std::env::current_dir().unwrap().join(path) }; }
@@ -15,7 +15,7 @@ pub fn executable(name: &str) -> PathBuf {
     panic!("real SSH test prerequisite missing: {name} on PATH");
 }
 pub fn user() -> String {
-    if let Ok(user) = std::env::var("FILEDRUST_TEST_SSH_USER") { return user; }
+    if let Ok(user) = std::env::var("HANDREL_TEST_SSH_USER") { return user; }
     #[cfg(unix)] unsafe {
         let mut record = std::mem::zeroed::<libc::passwd>(); let mut buffer = [0u8; 16384]; let mut result = std::ptr::null_mut();
         assert_eq!(libc::getpwuid_r(libc::geteuid(), &mut record, buffer.as_mut_ptr().cast(), buffer.len(), &mut result), 0);
@@ -37,7 +37,7 @@ pub fn ssh_path(path: &Path) -> String {
 }
 pub fn sftp_path(path: &Path) -> String { let text = path_text(path); if cfg!(windows) { format!("/{}", text.replace('\\', "/")) } else { text } }
 pub fn sandbox(prefix: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("filedrust {prefix}-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    let root = std::env::temp_dir().join(format!("handrel {prefix}-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
     fs::create_dir(&root).unwrap(); let root = fs::canonicalize(root).unwrap();
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap(); }
     #[cfg(windows)] {

@@ -1,10 +1,14 @@
-# fileDRust
+# HandRel
 
 > Cloud의 용량은 부족하고, USB는 번거로우신가요?
 
 **딸깍 한번으로 서버, 저장장치 없이 공유 폴더처럼 사용하기 위한**
 
 SSH 기반의 파일 백업·복원 및 **작업 인계(Handoff)** 를 지원하는 원격 동기화 CLI 도구.
+
+실행 명령은 `handrel`입니다. `cargo install --path . --locked`로 설치할 수 있습니다.
+이름 변경 시 양쪽 PC를 같은 버전으로 교체하고 전용 SSH forced command와 자동 시작 작업을 새 실행 파일로 다시 설정하세요.
+이름 변경 이전의 백업·대기열·인계 상태 파일은 자동으로 인식하거나 이관하지 않습니다. 기존 데이터는 별도 보관하고 새 백업을 만든 뒤 사용하세요.
 
 ## Feature
 
@@ -75,12 +79,12 @@ cargo run restore --backup-path ./backup1 --restore-to ./recovered
 `[backup]`을 설정했다면 `cargo run backup`만 실행해도 됩니다.
 `--source`와 `--targets`는 해당 기본값을 각각 덮어쓰며, 대상 목록은 병합하지 않습니다.
 
-백업은 매번 별도 `.filedrust-generation-*` 디렉토리에 전체 복사본을 만듭니다.
-검증·저장이 끝나면 루트 `.filedrust-manifest.json`을 교체해 최신 세대를 선택합니다.
+백업은 매번 별도 `.handrel-generation-*` 디렉토리에 전체 복사본을 만듭니다.
+검증·저장이 끝나면 루트 `.handrel-manifest.json`을 교체해 최신 세대를 선택합니다.
 실패하거나 강제 종료돼도 이전 성공 세대는 덮어쓰지 않습니다.
 대상이 여러 개일 때 최신 세대 전환은 대상별이며, 전체 대상이 한 번에 전환되지는 않습니다.
 
-`--backup-path ./backup1`은 최신 성공 세대, `--backup-path ./backup1/.filedrust-generation-이름`은
+`--backup-path ./backup1`은 최신 성공 세대, `--backup-path ./backup1/.handrel-generation-이름`은
 지정한 과거 세대를 복원합니다. 기존 평면 구조의 manifest 백업도 복원할 수 있습니다.
 manifest가 없는 이전 백업은 원본에서 다시 백업해야 합니다.
 과거 세대는 자동 삭제하지 않으므로 전체 복사본을 보관할 여유 공간이 필요합니다.
@@ -90,24 +94,24 @@ manifest가 없는 이전 백업은 원본에서 다시 백업해야 합니다.
 ### PC 간 인계
 
 ```sh
-fileDRust --config pc-a.toml agent run  # 양쪽 PC에서 각각 실행
-fileDRust push dev                     # local Source → peer Target
-fileDRust push dev --approve-initial <출력된 SHA-256 digest>
-fileDRust pull dev                     # peer Source → local Target
-fileDRust handoff dev --wait           # 오프라인 예약 접수, 완료와 구분
-fileDRust handoff dev --shutdown-source # Source의 로컬 승인도 필요, 기본 비활성
-fileDRust verify dev                   # 파일/Baseline 변경 없이 전체 비교
-fileDRust --json status
-fileDRust cancel <SESSION_ID>
-fileDRust --config pc-a.toml agent install   # 현재 사용자 로그인 후 자동 복구
-fileDRust --config pc-a.toml agent uninstall
+handrel --config pc-a.toml agent run  # 양쪽 PC에서 각각 실행
+handrel push dev                     # local Source → peer Target
+handrel push dev --approve-initial <출력된 SHA-256 digest>
+handrel pull dev                     # peer Source → local Target
+handrel handoff dev --wait           # 오프라인 예약 접수, 완료와 구분
+handrel handoff dev --shutdown-source # Source의 로컬 승인도 필요, 기본 비활성
+handrel verify dev                   # 파일/Baseline 변경 없이 전체 비교
+handrel --json status
+handrel cancel <SESSION_ID>
+handrel --config pc-a.toml agent install   # 현재 사용자 로그인 후 자동 복구
+handrel --config pc-a.toml agent uninstall
 ```
 
 첫 인계는 snapshot digest 승인이 필요합니다. 독립적인 Target 변경·출처 불명 파일은 덮거나 삭제하지 않습니다. 양쪽 앱·Git 작업을 멈춘 뒤 실행하세요. 파일시스템/Git의 원자적 snapshot은 아닙니다. UID/GID·ACL·xattr·Windows 속성/ADS·하드링크 관계는 전송하지 않으며 POSIX 권한은 양쪽 지원 시만 비교합니다. 완료는 OS sync/write-through 성공 기준이며 물리 전원 장애의 절대 보장은 아닙니다.
 SHA 검증 손상 등 영구 실패의 Abort 결과는 재시작 후에도 실패로 남습니다. Source snapshot 변경에만 새 attempt를 만들며, 이미 Source ACK를 기록한 인계는 되돌리지 않습니다.
 `--wait`는 요청을 내구적으로 저장하고 `WAITING_FOR_PEER`/0으로 반환합니다. 양쪽 Agent가 시작되면 재입력 없이 처리하며 첫 Baseline 승인은 여전히 필요합니다. 자동 시작은 로그인 뒤 사용자 Agent이며 원격 부팅·영구 절전 설정 변경은 하지 않습니다.
 종료는 Source의 `allow_source_shutdown=true`, 명시 옵션, 현재 연결의 양측 최종 검증이 모두 있어야 요청합니다. 종료 실패·응답 유실은 전송 완료와 별도로 6/unknown으로 보고하며 재시작 후 자동 반복하지 않습니다.
-네이티브 검증 workflow는 Linux/macOS 및 hosted Windows 빌드와, 별도 Windows 11 ordinary-user SSH lab을 구분합니다. 수동 `cross_lab`은 사전 구성한 실제 3×3 OS 환경에서만 실행합니다. 각 `handoff-<source>-<target>` environment의 `HANDOFF_CONFIG`(절대 경로), `HANDOFF_PROFILE`(기본 dev), 실행 중인 양쪽 Agent와 승인된 Baseline이 필요합니다. 전용 단일 mapping의 양쪽 루트에 `.filedrust-lab` 파일(`fileDRust native lab v1` + LF)을 두고 다른 사용자 데이터는 넣지 마세요. 이 검증은 종료를 허용하지 않습니다.
+네이티브 검증 workflow는 Linux/macOS 및 hosted Windows 빌드와, 별도 Windows 11 ordinary-user SSH lab을 구분합니다. 수동 `cross_lab`은 사전 구성한 실제 3×3 OS 환경에서만 실행합니다. 각 `handoff-<source>-<target>` environment의 `HANDOFF_CONFIG`(절대 경로), `HANDOFF_PROFILE`(기본 dev), 실행 중인 양쪽 Agent와 승인된 Baseline이 필요합니다. 전용 단일 mapping의 양쪽 루트에 `.handrel-lab` 파일(`HandRel native lab v1` + LF)을 두고 다른 사용자 데이터는 넣지 마세요. 이 검증은 종료를 허용하지 않습니다.
 오류에는 OS/아키텍처·오류 종류·가능한 OS 오류 코드와 원인 체인을 출력합니다. Agent 실패는 peer/profile/단계/attempt/config/state 경로를 내구 기록에 남기며 `--json status`/`sessions`에서도 확인할 수 있습니다. 네이티브 명령 실패는 명령·종료 상태·stdout/stderr를 보존합니다. Windows/macOS 실기 수용 검증은 아직 미실행입니다.
 
 ### 원격 동기화
@@ -125,7 +129,7 @@ cargo run sync --all
 `3 skip`으로 전체 동기화를 생략합니다. 한쪽에만 있는 파일은 삭제하지 않습니다.
 어느 쪽을 선택해도 이후 감시는 **로컬 → 원격 단방향**입니다.
 
-미완료 작업은 `.filedrust-sync-queue.json`에 남고 재시작 시 재시도합니다.
+미완료 작업은 `.handrel-sync-queue.json`에 남고 재시작 시 재시도합니다.
 재시도는 기록 당시가 아닌 현재 로컬 파일을 전송합니다.
 강제 종료 직전의 미기록 이벤트나 중단 중 변경은 자동 복구되지 않으므로 `--all`로 다시 비교하세요.
 

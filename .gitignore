@@ -2,7 +2,7 @@
 /log
 /TEMP
 .idea
-/.filedrust-sync-queue.json
-/.filedrust-sync-queue.tmp
-/.filedrust-sync.lock
+/.handrel-sync-queue.json
+/.handrel-sync-queue.tmp
+/.handrel-sync.lock
 config.toml

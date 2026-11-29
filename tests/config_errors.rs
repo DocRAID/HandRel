@@ -11,7 +11,7 @@ struct TestDir(PathBuf);
 impl TestDir {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
-            "fileDRust-config-{}-{}-{}",
+            "handrel-config-{}-{}-{}",
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
@@ -21,7 +21,7 @@ impl TestDir {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_fileDRust"))
+        Command::new(env!("CARGO_BIN_EXE_handrel"))
             .current_dir(&self.0)
             .args(args)
             .output()

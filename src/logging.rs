@@ -9,7 +9,7 @@ use std::path::PathBuf;
 pub fn diagnostic(error: &std::io::Error) -> String {
     use std::error::Error;
     use std::fmt::Write;
-    let mut message = format!("{error} [fileDRust={} platform={}/{} kind={:?} os_error={:?}]",
+    let mut message = format!("{error} [HandRel={} platform={}/{} kind={:?} os_error={:?}]",
         env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, error.kind(), error.raw_os_error());
     let mut cause = error.source();
     while let Some(error) = cause {

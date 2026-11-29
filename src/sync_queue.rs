@@ -9,8 +9,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-const JOURNAL: &str = ".filedrust-sync-queue.json";
-const LOCK: &str = ".filedrust-sync.lock";
+const JOURNAL: &str = ".handrel-sync-queue.json";
+const LOCK: &str = ".handrel-sync.lock";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Destination {
@@ -201,10 +201,10 @@ impl ActionQueue {
 pub(crate) fn is_internal_path(path: &Path) -> bool {
     if path.ancestors().any(crate::handoff::owned_internal) { return true; }
     match path.file_name().and_then(|name| name.to_str()) {
-        Some(JOURNAL | LOCK | ".filedrust-sync-queue.tmp") => true,
-        Some(name) if name.starts_with(".filedrust-download-") && name.ends_with(".tmp") => true,
-        Some("fileDRust.log") => {
-            std::env::current_dir().is_ok_and(|cwd| path == cwd.join("log/fileDRust.log"))
+        Some(JOURNAL | LOCK | ".handrel-sync-queue.tmp") => true,
+        Some(name) if name.starts_with(".handrel-download-") && name.ends_with(".tmp") => true,
+        Some("handrel.log") => {
+            std::env::current_dir().is_ok_and(|cwd| path == cwd.join("log/handrel.log"))
         }
         _ => false,
     }
@@ -221,7 +221,7 @@ mod tests {
     impl Directory {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
-                "filedrust-queue-{}-{}",
+                "handrel-queue-{}-{}",
                 std::process::id(),
                 ID.fetch_add(1, Ordering::Relaxed)
             ));
@@ -262,7 +262,7 @@ mod tests {
             assert!(ActionQueue::open_at(&directory.0, destination("host")).is_err());
         }
         fs::write(
-            directory.0.join(".filedrust-sync-queue.tmp"),
+            directory.0.join(".handrel-sync-queue.tmp"),
             b"interrupted write",
         )
         .unwrap();
@@ -304,7 +304,7 @@ mod tests {
             )
             .unwrap();
         let persisted = fs::read(directory.0.join(JOURNAL)).unwrap();
-        let temporary = directory.0.join(".filedrust-sync-queue.tmp");
+        let temporary = directory.0.join(".handrel-sync-queue.tmp");
         fs::create_dir(&temporary).unwrap();
         assert!(queue
             .push(

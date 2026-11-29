@@ -7,7 +7,7 @@ const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("filedrust-cli-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!("handrel-cli-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir(&root).unwrap(); let root = fs::canonicalize(root).unwrap();
         fs::write(root.join("config.toml"), format!(r#"
 [device]
@@ -27,7 +27,7 @@ remote_path = "./peer"
         Self(root)
     }
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_fileDRust")).args(args).current_dir(&self.0).output().unwrap()
+        Command::new(env!("CARGO_BIN_EXE_handrel")).args(args).current_dir(&self.0).output().unwrap()
     }
     fn seed(&self) {
         for path in ["state", "state/sessions", "state/cancel", "state/peers", "state/locks"] { private_dir(&self.0.join(path)); }
@@ -144,9 +144,9 @@ fn autostart_cli_refuses_to_replace_or_remove_an_unowned_user_job() {
     let fixture = Fixture::new(); let config = fs::canonicalize(fixture.0.join("config.toml")).unwrap();
     let digest = format!("{:x}", sha2::Sha256::digest(serde_json::to_vec(&config).unwrap()));
     let xdg = fixture.0.join("xdg"); let directory = xdg.join("systemd/user"); fs::create_dir_all(&directory).unwrap();
-    let path = directory.join(format!("fileDRust-{}.service", &digest[..16])); fs::write(&path, b"foreign user job").unwrap();
+    let path = directory.join(format!("handrel-{}.service", &digest[..16])); fs::write(&path, b"foreign user job").unwrap();
     for action in ["install", "uninstall"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_fileDRust")).args(["agent", action]).env("XDG_CONFIG_HOME", &xdg).current_dir(&fixture.0).output().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_handrel")).args(["agent", action]).env("XDG_CONFIG_HOME", &xdg).current_dir(&fixture.0).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(fs::read(&path).unwrap(), b"foreign user job"); assert!(!fixture.0.join("work").exists());
     }

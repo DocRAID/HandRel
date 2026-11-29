@@ -17,7 +17,7 @@ impl Lab {
     pub fn new(connector: &'static str) -> Self {
         let root = process::sandbox("handoff"); process::keys(&root);
         let listener_device = if connector == "a" { "b" } else { "a" };
-        let forced = format!("{} --config {} agent serve --peer {connector}", quote(Path::new(env!("CARGO_BIN_EXE_fileDRust"))), quote(&root.join(format!("{listener_device}.toml"))));
+        let forced = format!("{} --config {} agent serve --peer {connector}", quote(Path::new(env!("CARGO_BIN_EXE_handrel"))), quote(&root.join(format!("{listener_device}.toml"))));
         let forced = forced.replace('\\', "\\\\").replace('"', "\\\"");
         fs::write(root.join("authorized_keys"), format!("restrict,command=\"{forced}\" {}", fs::read_to_string(root.join("client_key.pub")).unwrap())).unwrap();
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(root.join("authorized_keys"), fs::Permissions::from_mode(0o600)).unwrap(); }
@@ -30,7 +30,7 @@ impl Lab {
         Self { root, address, connector, _sshd: server }
     }
     pub fn agent(&self, device: &str) -> Process {
-        let child = Command::new(env!("CARGO_BIN_EXE_fileDRust")).args(["--config", &format!("{device}.toml"), "agent", "run"]).current_dir(&self.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(File::create(self.root.join(format!("agent-{device}.log"))).unwrap()).spawn().unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_handrel")).args(["--config", &format!("{device}.toml"), "agent", "run"]).current_dir(&self.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(File::create(self.root.join(format!("agent-{device}.log"))).unwrap()).spawn().unwrap();
         let mut process = Process(child); let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Ok(lock) = File::open(self.root.join(format!("state-{device}/locks/agent.lock"))) {
@@ -41,7 +41,7 @@ impl Lab {
     }
     pub fn cli(&self, device: &str, args: &[&str]) -> (i32, serde_json::Value) {
         let out = self.root.join("cli.out"); let err = self.root.join("cli.err");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fileDRust")); command.args(["--config", &format!("{device}.toml"), "--json"]).args(args).current_dir(&self.root).stdin(Stdio::null()).stdout(File::create(&out).unwrap()).stderr(File::create(&err).unwrap());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_handrel")); command.args(["--config", &format!("{device}.toml"), "--json"]).args(args).current_dir(&self.root).stdin(Stdio::null()).stdout(File::create(&out).unwrap()).stderr(File::create(&err).unwrap());
         let mut process = Process(command.spawn().unwrap()); let deadline = Instant::now() + Duration::from_secs(12);
         let status = loop { if let Some(status) = process.0.try_wait().unwrap() { break status; } assert!(Instant::now() < deadline, "CLI deadline: {}", self.logs()); std::thread::sleep(Duration::from_millis(10)); };
         let bytes = fs::read(out).unwrap(); let value = serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("CLI JSON: {error}; stdout={}; {}", String::from_utf8_lossy(&bytes), self.logs()));
@@ -91,7 +91,7 @@ impl Lab {
         compiler.arg("--edition=2021").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/proxy.rs")).arg("-o").arg(&proxy);
         checked(compiler);
         let listener = if self.connector == "a" { "b" } else { "a" };
-        let command = [proxy, PathBuf::from(env!("CARGO_BIN_EXE_fileDRust")), self.root.join(format!("{listener}.toml")), PathBuf::from(self.connector), PathBuf::from(phase), self.root.clone()]
+        let command = [proxy, PathBuf::from(env!("CARGO_BIN_EXE_handrel")), self.root.join(format!("{listener}.toml")), PathBuf::from(self.connector), PathBuf::from(phase), self.root.clone()]
             .iter().map(|path| quote(path)).collect::<Vec<_>>().join(" ");
         let command = command.replace('\\', "\\\\").replace('"', "\\\"");
         fs::write(self.root.join("authorized_keys"), format!("restrict,command=\"{command}\" {}", fs::read_to_string(self.root.join("client_key.pub")).unwrap())).unwrap();

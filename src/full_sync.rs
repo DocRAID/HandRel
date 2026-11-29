@@ -266,7 +266,7 @@ mod tests {
         fn new() -> Self {
             loop {
                 let path = std::env::temp_dir().join(format!(
-                    "filedrust-full-{}-{}",
+                    "handrel-full-{}-{}",
                     std::process::id(),
                     NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
                 ));
@@ -350,7 +350,7 @@ mod tests {
         fs::create_dir_all(fixture.0.join("cache.tmp/nested")).unwrap();
         fs::write(fixture.0.join("cache.tmp/nested/ordinary"), b"ignored").unwrap();
         fs::write(fixture.0.join("draft~"), b"ignored").unwrap();
-        fs::write(fixture.0.join(".filedrust-sync-queue.json"), b"internal").unwrap();
+        fs::write(fixture.0.join(".handrel-sync-queue.json"), b"internal").unwrap();
         fs::write(fixture.0.join("kept"), b"kept").unwrap();
         let roots = [fixture.0.clone(), fixture.0.join("cache.tmp/nested")];
         let snapshot = local_snapshot(&roots, false).unwrap();
@@ -358,7 +358,7 @@ mod tests {
         let mut remote = local_snapshot(&roots, true).unwrap();
         assert_eq!(remote.len(), 6);
         remote.insert(
-            fixture.0.join(".filedrust-sync-queue.json"),
+            fixture.0.join(".handrel-sync-queue.json"),
             file("internal"),
         );
         remote.insert(fixture.0.with_extension("outside"), file("outside"));

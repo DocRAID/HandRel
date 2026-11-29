@@ -213,7 +213,7 @@ pub fn create_directory(parent: &Dir, name: &OsStr) -> io::Result<()> {
     {
         let pinned = pin_directory(parent)?;
         loop {
-            let temporary = format!(".filedrust-dir-{}-{}", std::process::id(), NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed));
+            let temporary = format!(".handrel-dir-{}-{}", std::process::id(), NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed));
             match pinned.create_dir(&temporary) {
                 Ok(()) => {
                     let result = native_rename(&pinned, OsStr::new(&temporary), &pinned, name, false);
@@ -451,7 +451,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             loop {
-                let path = std::env::temp_dir().join(format!("filedrust-storage-{}-{}", std::process::id(), NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)));
+                let path = std::env::temp_dir().join(format!("handrel-storage-{}-{}", std::process::id(), NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)));
                 match fs::create_dir(&path) {
                     Ok(()) => return Self(fs::canonicalize(path).unwrap()),
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,

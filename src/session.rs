@@ -582,7 +582,7 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!("filedrust-session-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
+            let root = std::env::temp_dir().join(format!("handrel-session-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
             fs::create_dir(&root).unwrap(); Self(fs::canonicalize(root).unwrap())
         }
         fn store(&self) -> Store { Store::open(&self.0.join("state")).unwrap() }

@@ -10,7 +10,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
-const AGENT_COMMAND: &str = "fileDRust-agent-v1";
+const AGENT_COMMAND: &str = "handrel-agent-v1";
 
 pub struct Negotiated { pub peer: Hello, pub fingerprints: BTreeMap<String, String>, pub unix_mode: bool }
 pub fn hello(config: &HandoffConfig, peer: &str) -> io::Result<Hello> {
@@ -641,7 +641,7 @@ impl<'a> Engine<'a> {
             if std::fs::canonicalize(self.config_path)? != self.config_path { return Err(handoff::failure(6, "Source configuration path changed")); }
             // This outcome reaches the peer; TOML error excerpts may contain unrelated legacy credentials.
             let fresh = crate::configure::get_handoff_config(self.config_path).map_err(|error| handoff::failure(6,
-                format!("Source configuration no longer validates at {} [kind={:?} os_error={:?}]; run local fileDRust --config <this config> status for parser details",
+                format!("Source configuration no longer validates at {} [kind={:?} os_error={:?}]; run local handrel --config <this config> status for parser details",
                     self.config_path.display(), error.kind(), error.raw_os_error())))?;
             let profile = fresh.profiles.get(&self.session.profile).ok_or_else(|| handoff::failure(6, "Source profile removed"))?;
             if fresh.device.name != self.session.source || fresh.agent.state_dir != self.store.root || profile.peer != self.peer
@@ -1260,7 +1260,7 @@ mod tests {
     struct Fixture(std::path::PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("filedrust-agent-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let path = std::env::temp_dir().join(format!("handrel-agent-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             fs::create_dir(&path).unwrap(); Self(fs::canonicalize(path).unwrap())
         }
         fn config(&self, device: &str, peer: &str, connect: bool) -> (HandoffConfig, std::path::PathBuf) {
@@ -1370,7 +1370,7 @@ remote_path = "./{peer}"
         let plan: handoff::Plan = sa.immutable("plans", saved.plan_id.as_deref().unwrap()).unwrap();
         let approved = request(&sa, false, Some(plan.approval_digest)); assert_eq!(transfer(&fixture, &approved).unwrap(), 0);
         assert_eq!(fs::read(fixture.0.join("b/file")).unwrap(), b"first"); assert!(fixture.0.join("b/empty").is_dir());
-        assert!(crate::sync_queue::is_internal_path(&fixture.0.join("b/.filedrust-handoff")));
+        assert!(crate::sync_queue::is_internal_path(&fixture.0.join("b/.handrel-handoff")));
         let old = fs::metadata(fixture.0.join("b/file")).unwrap();
         let noop = request(&sa, false, None); assert_eq!(transfer(&fixture, &noop).unwrap(), 0);
         assert_eq!(old.modified().unwrap(), fs::metadata(fixture.0.join("b/file")).unwrap().modified().unwrap());
@@ -1439,7 +1439,7 @@ remote_path = "./{peer}"
         let mut progress = store.progress(&engine.session, 0, &plan.operations[0]).unwrap().unwrap();
         progress.applied = false; store.save_progress(&engine.session, &progress, &plan.operations[0]).unwrap();
         let root = storage::open_directory(&fixture.0.join("b")).unwrap();
-        let recovery_path = fixture.0.join("b/.filedrust-handoff").join(&engine.session.session_id).join("1/staging");
+        let recovery_path = fixture.0.join("b/.handrel-handoff").join(&engine.session.session_id).join("1/staging");
         let staging = storage::open_directory(&recovery_path).unwrap();
         storage::publish_new_entry(&root, OsStr::new("new"), &staging, OsStr::new("recovery-0")).unwrap();
         fs::write(recovery_path.join("recovery-0/user"), b"concurrent data").unwrap(); drop(staging); drop(root); drop(engine);

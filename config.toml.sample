@@ -31,7 +31,7 @@ targets = ["./target1", "./target2"]
 name = "pc-a"
 
 [agent]
-state_dir = "./.filedrust"      # Private state must be outside every mapped working root.
+state_dir = "./.handrel"      # Private state must be outside every mapped working root.
 reconnect_interval = "30s"     # 1 second to 1 hour; default 30 seconds.
 # Status is a cached last observation, not a claim that the peer is currently online.
 # State directories/files are private (Unix 0700/0600; Windows current-user + SYSTEM DACL).
@@ -47,15 +47,15 @@ connect = true                # Exactly one PC connects; independent of Push/Pul
 host = "pc-b.example.net"      # host/user/ssh_key required only for connect=true.
 port = 22
 user = "alice"
-ssh_key = "~/.ssh/filedrust_pc_b" # Dedicated unencrypted key, not a general unrestricted shell key.
-# A portable dedicated key: ssh-keygen -t rsa -b 3072 -m PEM -N "" -f ~/.ssh/filedrust_pc_b
+ssh_key = "~/.ssh/handrel_pc_b" # Dedicated unencrypted key, not a general unrestricted shell key.
+# A portable dedicated key: ssh-keygen -t rsa -b 3072 -m PEM -N "" -f ~/.ssh/handrel_pc_b
 known_hosts = "~/.ssh/known_hosts"
 # The listener uses the system OpenSSH server and a dedicated server-owned forced command:
-# restrict,command="<absolute fileDRust> --config <absolute config> agent serve --peer pc-a" <public key>
+# restrict,command="<absolute handrel> --config <absolute config> agent serve --peer pc-a" <public key>
 # Install with the native sshd argument quoting for that OS; deny forwarding, PTY and arbitrary shell.
 # Do not retain an unrestricted authorized_keys entry for this same key.
 # Windows OpenSSH binding must not rely on ExposeAuthInfo, AcceptEnv or AuthorizedKeysCommand.
-# Unix example for paths containing spaces: command="'/opt/file DRust' --config '/home/alice/pc b.toml' agent serve --peer pc-a"
+# Unix example for paths containing spaces: command="'/opt/handrel app' --config '/home/alice/pc b.toml' agent serve --peer pc-a"
 # Windows uses native quoted executable/config arguments, escaped again inside authorized_keys command="...".
 # `push dev` makes this PC Source; `pull dev` makes the peer Source, regardless of connect.
 # A missing Agent/offline transfer is never reported as completed; status retains the request ID.

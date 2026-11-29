@@ -13,8 +13,8 @@ use unicode_normalization::UnicodeNormalization;
 
 pub const UNSUPPORTED_ATTRIBUTES: &str = "UID/GID, ACL, xattr, Windows attributes/ADS and hardlink relationships are not transferred; POSIX modes only when both peers support them";
 static PROBE_ID: AtomicU64 = AtomicU64::new(0);
-pub const INTERNAL: &str = ".filedrust-handoff";
-const INIT_PREFIX: &str = ".filedrust-handoff-new-";
+pub const INTERNAL: &str = ".handrel-handoff";
+const INIT_PREFIX: &str = ".handrel-handoff-new-";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -236,7 +236,7 @@ pub fn probe_names(root: &Path, source: &BTreeMap<String, Entry>, target: &BTree
     let parent_path = existing_parent(root)?;
     let parent = storage::open_directory(&parent_path)?;
     let name = loop {
-        let name = format!(".filedrust-probe-{}-{}", std::process::id(), PROBE_ID.fetch_add(1, Ordering::Relaxed));
+        let name = format!(".handrel-probe-{}-{}", std::process::id(), PROBE_ID.fetch_add(1, Ordering::Relaxed));
         let mut builder = cap_std::fs::DirBuilder::new();
         #[cfg(unix)]
         { use cap_std::fs::DirBuilderExt; builder.mode(0o700); }
@@ -382,7 +382,7 @@ pub fn retryable(error: &io::Error) -> bool {
         || matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof | io::ErrorKind::NotConnected)
 }
 
-const OWNER: &str = ".filedrust-owner.json";
+const OWNER: &str = ".handrel-owner.json";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Owner {
@@ -620,9 +620,9 @@ impl TargetTransaction {
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 for entry in directory.entries()? {
-                    if entry?.file_name() != OsStr::new(".filedrust-owner.tmp") { return Err(invalid("unmarked attempt contains unowned entries")); }
+                    if entry?.file_name() != OsStr::new(".handrel-owner.tmp") { return Err(invalid("unmarked attempt contains unowned entries")); }
                 }
-                match directory.remove_file(".filedrust-owner.tmp") { Ok(()) => {}, Err(error) if error.kind() == io::ErrorKind::NotFound => {}, Err(error) => return Err(error) }
+                match directory.remove_file(".handrel-owner.tmp") { Ok(()) => {}, Err(error) if error.kind() == io::ErrorKind::NotFound => {}, Err(error) => return Err(error) }
                 storage::write_json(&path.join(OWNER), owner).map_err(io::Error::from)?;
             }
             Err(error) => return Err(error),
@@ -923,7 +923,7 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("filedrust-handoff-{}-{}", std::process::id(), PROBE_ID.fetch_add(1, Ordering::Relaxed)));
+            let path = std::env::temp_dir().join(format!("handrel-handoff-{}-{}", std::process::id(), PROBE_ID.fetch_add(1, Ordering::Relaxed)));
             fs::create_dir(&path).unwrap();
             Self(fs::canonicalize(path).unwrap())
         }
@@ -1054,6 +1054,6 @@ mod tests {
         let source = BTreeMap::from([("A".into(), file("a"))]);
         let target = BTreeMap::from([("a".into(), file("b"))]);
         assert_eq!(probe_names(&fixture.0, &source, &target).is_ok(), distinct);
-        assert!(!fs::read_dir(&fixture.0).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(".filedrust-probe-")));
+        assert!(!fs::read_dir(&fixture.0).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(".handrel-probe-")));
     }
 }

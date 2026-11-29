@@ -215,7 +215,7 @@ mod private_windows {
             let attributes = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor, bInheritHandle: 0 };
             let result = (|| {
                 loop {
-                    let temporary = format!(".filedrust-private-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+                    let temporary = format!(".handrel-private-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
                     let path = crate::storage::directory_path(parent)?.join(&temporary);
                     if CreateDirectoryW(wide(path.as_os_str()).as_ptr(), &attributes) == 0 {
                         let error = io::Error::last_os_error();
@@ -298,7 +298,7 @@ pub fn autostart(config: &Path, state: &Path, remove: bool) -> io::Result<()> {
     if [executable, config_text, state_text].iter().any(|value| value.chars().any(|c| c < '\u{20}' && !matches!(c, '\t' | '\r' | '\n'))) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "autostart XML cannot represent this path's control characters"));
     }
-    let digest = crate::handoff::digest(&config)?; let id = &digest[..16]; let marker = format!("fileDRust config-sha256={digest}");
+    let digest = crate::handoff::digest(&config)?; let id = &digest[..16]; let marker = format!("HandRel config-sha256={digest}");
     let _store = crate::session::Store::open(state)?;
     let _lock = _store.lock(&crate::handoff::digest(&("autostart", config))?)?;
     #[cfg(unix)]
@@ -308,7 +308,7 @@ pub fn autostart(config: &Path, state: &Path, remove: bool) -> io::Result<()> {
         let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or(home_dir()?.join(".config"));
         if !base.is_absolute() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "XDG_CONFIG_HOME must be absolute")); }
         let directory = base.join("systemd/user"); create_dir_all(&directory)?;
-        let name = format!("fileDRust-{id}.service"); let path = directory.join(&name); validate_job_path(&path)?;
+        let name = format!("handrel-{id}.service"); let path = directory.join(&name); validate_job_path(&path)?;
         let exists = owned_job(&path, &marker)?;
         let native = native_output(std::process::Command::new("systemctl").args(["--user", "show", &name, "--property=LoadState", "--property=FragmentPath"]))?;
         let native = String::from_utf8(native).map_err(|_| io::Error::other("invalid systemd job description"))?;
@@ -323,7 +323,7 @@ pub fn autostart(config: &Path, state: &Path, remove: bool) -> io::Result<()> {
             native_output(std::process::Command::new("systemctl").args(["--user", "daemon-reload"]))?;
         } else {
             let args = [executable, "--config", config_text, "agent", "run"].map(|arg| systemd_quote(arg).replace('$', "$$")).join(" ");
-            let content = format!("# {marker}\n[Unit]\nDescription=fileDRust Handoff\n[Service]\nType=simple\nExecStart={args}\nWorkingDirectory={}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=10\n[Install]\nWantedBy=default.target\n", systemd_quote(state_text));
+            let content = format!("# {marker}\n[Unit]\nDescription=HandRel Handoff\n[Service]\nType=simple\nExecStart={args}\nWorkingDirectory={}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=10\n[Install]\nWantedBy=default.target\n", systemd_quote(state_text));
             crate::storage::write_bytes(&path, content.as_bytes()).map_err(io::Error::from)?;
             native_output(std::process::Command::new("systemctl").args(["--user", "daemon-reload"]))?;
             native_output(std::process::Command::new("systemctl").args(["--user", "enable", "--now", &name]))?;
@@ -333,7 +333,7 @@ pub fn autostart(config: &Path, state: &Path, remove: bool) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         let directory = home_dir()?.join("Library/LaunchAgents"); create_dir_all(&directory)?;
-        let name = format!("io.github.DocRAID.fileDRust.{id}"); let path = directory.join(format!("{name}.plist")); validate_job_path(&path)?;
+        let name = format!("io.github.DocRAID.handrel.{id}"); let path = directory.join(format!("{name}.plist")); validate_job_path(&path)?;
         let exists = owned_job(&path, &marker)?; let domain = format!("gui/{}", unsafe { libc::geteuid() });
         let listing = native_output(std::process::Command::new("launchctl").arg("list"))?;
         let listing = String::from_utf8(listing).map_err(|_| io::Error::other("invalid launchctl job listing"))?;
@@ -359,7 +359,7 @@ pub fn autostart(config: &Path, state: &Path, remove: bool) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        let name = format!("fileDRust-{id}"); let user = private_windows::user_sid()?;
+        let name = format!("handrel-{id}"); let user = private_windows::user_sid()?;
         let listing = native_output(std::process::Command::new("schtasks").args(["/Query", "/FO", "CSV", "/NH"]))?;
         let needle = format!("\"\\{name}\",");
         let wide: Vec<u8> = needle.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -450,7 +450,7 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static ID: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
-            "filedrust-platform-{}-{}",
+            "handrel-platform-{}-{}",
             std::process::id(),
             ID.fetch_add(1, Ordering::Relaxed),
         ));
@@ -467,16 +467,16 @@ mod tests {
     }
     #[test]
     fn autostart_collision_preserves_unowned_job() {
-        let root = std::env::temp_dir().join(format!("filedrust-autostart-{}", std::process::id())); std::fs::create_dir(&root).unwrap();
+        let root = std::env::temp_dir().join(format!("handrel-autostart-{}", std::process::id())); std::fs::create_dir(&root).unwrap();
         let path = root.join("other.service"); std::fs::write(&path, b"unrelated user job").unwrap();
-        assert_eq!(owned_job(&path, "fileDRust config-sha256=unrelated").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(owned_job(&path, "HandRel config-sha256=unrelated").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(std::fs::read(&path).unwrap(), b"unrelated user job"); std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn missing_native_command_reports_program_and_original_error_kind() {
-        let program = std::env::temp_dir().join(format!("filedrust-missing-command-{}", std::process::id())).join("missing.exe");
+        let program = std::env::temp_dir().join(format!("handrel-missing-command-{}", std::process::id())).join("missing.exe");
         let error = native_output(&mut std::process::Command::new(&program)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound); assert!(error.to_string().contains("filedrust-missing-command"));
+        assert_eq!(error.kind(), io::ErrorKind::NotFound); assert!(error.to_string().contains("handrel-missing-command"));
         assert!(error.to_string().contains("os_error=Some("));
     }
     #[cfg(unix)]
@@ -489,8 +489,8 @@ mod tests {
     #[cfg(target_os="linux")]
     #[test]
     fn native_systemd_parser_accepts_quoted_paths() {
-        let root = std::env::temp_dir().join(format!("filedrust-systemd-{}", std::process::id())); std::fs::create_dir(&root).unwrap();
-        let path = root.join("fileDRust-test.service");
+        let root = std::env::temp_dir().join(format!("handrel-systemd-{}", std::process::id())); std::fs::create_dir(&root).unwrap();
+        let path = root.join("handrel-test.service");
         let args = ["/usr/bin/true", "--config", "/tmp/한 글%$\"file\n.toml", "agent", "run"].map(|arg| systemd_quote(arg).replace('$', "$$")).join(" ");
         std::fs::write(&path, format!("[Service]\nExecStart={args}\n")).unwrap();
         let result = std::process::Command::new("systemd-analyze").args(["--user", "--man=no", "verify"]).arg(&path).output().expect("native systemd-analyze required");
@@ -511,8 +511,8 @@ mod tests {
     #[cfg(target_os="macos")]
     #[test]
     fn native_plist_parser_preserves_program_arguments() {
-        let args = ["/Applications/file DRust", "--config", "/tmp/한글<&'\" \r.toml", "agent", "run"];
-        let path = std::env::temp_dir().join(format!("filedrust-plist-{}.plist", std::process::id()));
+        let args = ["/Applications/handrel app", "--config", "/tmp/한글<&'\" \r.toml", "agent", "run"];
+        let path = std::env::temp_dir().join(format!("handrel-plist-{}.plist", std::process::id()));
         let body = args.map(|arg| format!("<string>{}</string>", xml(arg))).join("");
         std::fs::write(&path, format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><array>{body}</array></plist>")).unwrap();
         let result = std::process::Command::new("plutil").args(["-convert", "json", "-o", "-"]).arg(&path).output().unwrap();

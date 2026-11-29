@@ -30,7 +30,7 @@ use std::{fs, io, path::PathBuf, time::SystemTime};
 use walkdir::WalkDir;
 
 #[derive(Parser, Debug)]
-#[command(name = "fileDRust2")]
+#[command(name = "handrel")]
 #[command(about = "Multipurpose backup tools", long_about = None)]
 struct Cli {
     #[arg(long, global = true, default_value = "config.toml")]
@@ -123,7 +123,7 @@ fn run() -> io::Result<u8> {
         agent::serve_stdio(&configure::get_handoff_config(&config_path)?, &config_path, peer)?;
         return Ok(0);
     }
-    let _log_handle = log_init(PathBuf::from("log/fileDRust.log"))?;
+    let _log_handle = log_init(PathBuf::from("log/handrel.log"))?;
     trace!(
         "=============== [ Start at : {}-{}-{} {}:{}:{} ] ================",
         Local::now().year(),
@@ -134,7 +134,7 @@ fn run() -> io::Result<u8> {
         Local::now().second()
     );
 
-    info!("fileDRust started.");
+    info!("HandRel started.");
     trace!("{:?}", &cli);
 
     let is_pull = matches!(&cli.command, Commands::Pull { .. });
@@ -252,18 +252,18 @@ mod tests {
     fn backup_cli_overrides_each_default_independently() {
         for (args, expected_source, expected_targets) in [
             (
-                vec!["fileDRust2", "backup", "--source", "./other"],
+                vec!["handrel", "backup", "--source", "./other"],
                 "./other",
                 vec!["./backup1", "./backup2"],
             ),
             (
-                vec!["fileDRust2", "backup", "--targets", "./other"],
+                vec!["handrel", "backup", "--targets", "./other"],
                 "./TEMP",
                 vec!["./other"],
             ),
             (
                 vec![
-                    "fileDRust2",
+                    "handrel",
                     "backup",
                     "--source",
                     "./explicit",

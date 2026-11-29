@@ -1165,9 +1165,9 @@ mod tests {
     #[test]
     fn recovery_replays_current_files_and_respects_delete_and_temp_flags() {
         use std::collections::HashSet;
-        let gone = PathBuf::from("/filedrust-test/gone");
-        let present = PathBuf::from("/filedrust-test/present");
-        let temporary = PathBuf::from("/filedrust-test/editor.tmp");
+        let gone = PathBuf::from("/handrel-test/gone");
+        let present = PathBuf::from("/handrel-test/present");
+        let temporary = PathBuf::from("/handrel-test/editor.tmp");
         let known = HashSet::from([gone.clone(), present.clone()]);
         let current = HashSet::from([present.clone(), temporary.clone()]);
         let actions = super::recovery_actions(&known, &current, &source(true, false));
@@ -1191,7 +1191,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         let directory = std::env::temp_dir().join(format!(
-            "filedrust-initial-buffer-{}-{}",
+            "handrel-initial-buffer-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
