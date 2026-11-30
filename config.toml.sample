@@ -57,17 +57,12 @@ delete_policy = "tracked-only"
 # true와 명령 옵션이 모두 필요하며, 종료 직전에 설정을 다시 확인합니다.
 allow_source_shutdown = false
 
-# 원격 source 종료(handrel pull --shutdown-source)는 위 로컬 허용 값으로 승인하지 않습니다.
-# 원격 사용자가 target_working_dir 루트에 .handrel-shutdown.toml을 직접 준비해야 합니다:
-# allow_shutdown = true
-# os = "linux"  # 실제 원격 OS: linux, macos, windows
-# 파일은 일반 파일이며 안전한 소유권/권한이어야 합니다(Unix 0600 권장).
-# Windows: 소유자는 SSH 사용자 또는 SYSTEM. 상속과 다른 허용 항목을 제거해 SSH 사용자+SYSTEM만 허용.
-# 클라이언트는 이 파일을 만들거나 승인하지 않으며 전송 대상에서도 제외합니다.
-# 전송 최종 검증 뒤 종료 직전에 원격 허용 파일을 다시 읽어 확인합니다.
-# SSH 계정은 고정 OS 종료 명령 실행과 실제 종료 권한이 필요합니다(SFTP 전용 계정은 종료 불가).
-# 원격 Linux: /usr/bin/systemctl --no-ask-password poweroff; 원격 macOS: /sbin/shutdown -h now.
-# 해당 SSH 계정에 실제 종료 권한이 있어야 하며, 자동 권한 상승은 하지 않습니다.
+# handrel pull --shutdown-source는 SSH 계정 권한으로 원격 PC의 종료를 요청합니다.
+# 위의 로컬 허용 값과는 별개이며, 원격 허용 파일은 필요하지 않습니다.
+# SSH 명령으로 원격 OS를 확인하므로 OS 확인·종료 명령 실행과 실제 종료 권한이 필요합니다.
+# SFTP 전용 계정은 파일 전송만 가능하며, 원격 종료는 사용할 수 없습니다.
+# Linux: /usr/bin/systemctl --no-ask-password poweroff; macOS: /sbin/shutdown -h now.
+# Windows: 기본 shutdown.exe /s /t 0. 자동 권한 상승이나 강제 앱 종료는 하지 않습니다.
 # 종료 거부·실패·응답 유실은 코드 6. 검증된 전송은 유지하고 불확실한 종료를 자동 재요청하지 않습니다.
 
 # 보호 경로는 기본 거부. true여도 권한 상승하지 않으며 일반 작업 폴더에는 false 권장.

@@ -67,6 +67,23 @@ allow_protected_paths = true
         assert_eq!(result["state"], "COMPLETED"); assert_eq!(result["direction"], direction);
         result
     }
+    #[cfg(unix)]
+    pub fn restrict_shutdown_commands(&self) {
+        use std::os::unix::fs::PermissionsExt;
+        let sshd = executable("sshd");
+        let prefix = sshd.parent().unwrap().parent().unwrap();
+        let server = ["lib/ssh/sftp-server", "lib/openssh/sftp-server", "libexec/sftp-server"]
+            .into_iter().map(|path| prefix.join(path)).find(|path| path.is_file())
+            .expect("native OpenSSH package must provide an external SFTP server");
+        let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+        let script = self.root.join("ssh-policy");
+        fs::write(&script, format!("#!/bin/sh\ncase \"$SSH_ORIGINAL_COMMAND\" in\n  internal-sftp) exec {} ;;\n  'uname -s') exec uname -s ;;\n  *) printf '%s\\n' \"$SSH_ORIGINAL_COMMAND\" >> {}; printf '%s\\n' 'SSH account denies shutdown' >&2; exit 77 ;;\nesac\n",
+            quote(&path_text(&server)), quote(&path_text(&self.root.join("shutdown.requests"))))).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let command = quote(&path_text(&script)).replace('\\', "\\\\").replace('"', "\\\"");
+        let key = fs::read_to_string(self.root.join("client_key.pub")).unwrap();
+        fs::write(self.root.join("authorized_keys"), format!("restrict,command=\"{command}\" {key}")).unwrap();
+    }
     pub fn stop_server(&mut self) { self.server.child.0.kill().unwrap(); self.server.child.0.wait().unwrap(); }
     pub fn restart_server(&mut self) {
         self.server.child = Process(Command::new(executable("sshd")).args(["-D", "-e", "-f"]).arg(self.root.join("sshd_config"))

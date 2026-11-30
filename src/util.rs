@@ -468,50 +468,15 @@ impl RemoteSync {
         }
     }
 
-    pub(crate) fn shutdown_permission(&self) -> io::Result<String> {
-        let (path, os, hash) = self.read_shutdown_permission()?;
-        if os == "windows" { self.exec_fixed(&windows_shutdown_command(&path, &hash, false))?; }
-        Ok(os)
+    pub(crate) fn shutdown_platform(&self) -> io::Result<&'static str> {
+        detect_shutdown_platform(|command| self.exec_fixed(command))
     }
 
-    fn read_shutdown_permission(&self) -> io::Result<(String, String, String)> {
-        use io::Read;
-        let root = self.config.target.target_working_dir.as_deref().ok_or_else(|| io::Error::other("missing remote root"))?;
-        let path = format!("{}/.handrel-shutdown.toml", root.trim_end_matches('/'));
-        let sftp = self.sftp()?;
-        validate_remote_parents(&sftp, &path)?;
-        let metadata = sftp.lstat(Path::new(&path)).map_err(ssh_io)?;
-        if !metadata.is_file() || metadata.size.is_none_or(|size| size > 4096) {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "remote shutdown permission must be a small regular non-symlink file"));
-        }
-        let mut bytes = Vec::new();
-        sftp.open(Path::new(&path)).map_err(ssh_io)?.take(4097).read_to_end(&mut bytes)?;
-        let after = sftp.lstat(Path::new(&path)).map_err(ssh_io)?;
-        if bytes.len() > 4096 || (after.uid, after.perm, after.size, after.mtime) != (metadata.uid, metadata.perm, metadata.size, metadata.mtime) {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "remote shutdown permission changed while reading"));
-        }
-        let os = parse_shutdown_permission(&bytes)?;
-        if os != "windows" {
-            let home = sftp.realpath(Path::new(".")).map_err(ssh_io)?;
-            let owner = sftp.stat(&home).map_err(ssh_io)?.uid;
-            validate_shutdown_metadata(metadata.uid, metadata.perm, owner)?;
-        }
-        let path = sftp.realpath(Path::new(&path)).map_err(ssh_io)?.to_str().ok_or_else(|| io::Error::other("non-UTF8 remote permission path"))?.to_owned();
-        Ok((path, os, format!("{:x}", Sha256::digest(&bytes))))
+    pub(crate) fn shutdown_remote(&self, os: &str) -> io::Result<()> {
+        self.exec_fixed(shutdown_command(os)?).map(|_| ())
     }
 
-    pub(crate) fn shutdown_remote(&self) -> io::Result<()> {
-        let (path, os, hash) = self.read_shutdown_permission()?;
-        let command = match os.as_str() {
-            "linux" => "/usr/bin/systemctl --no-ask-password poweroff".to_owned(),
-            "macos" => "/sbin/shutdown -h now".to_owned(),
-            "windows" => windows_shutdown_command(&path, &hash, true),
-            _ => unreachable!("permission parser validates OS"),
-        };
-        self.exec_fixed(&command)
-    }
-
-    fn exec_fixed(&self, command: &str) -> io::Result<()> {
+    fn exec_fixed(&self, command: &str) -> io::Result<String> {
         use io::Read;
         let mut channel = self.session.as_ref().ok_or_else(|| io::Error::other("SSH disconnected"))?.channel_session().map_err(ssh_io)?;
         channel.exec(command).map_err(ssh_io)?;
@@ -520,8 +485,10 @@ impl RemoteSync {
         channel.stderr().read_to_string(&mut output)?;
         channel.wait_close().map_err(ssh_io)?;
         let status = channel.exit_status().map_err(ssh_io)?;
-        if status != 0 { return Err(io::Error::other(format!("remote native permission/shutdown command exited {status}: {output}"))); }
-        Ok(())
+        if status != 0 {
+            return Err(io::Error::other(format!("remote command {command:?} exited {status}: {output}")));
+        }
+        Ok(output)
     }
 
     fn sftp(&self) -> io::Result<Sftp> {
@@ -772,73 +739,35 @@ fn remove_remote_path(sftp: &Sftp, remote: &str) -> io::Result<()> {
     }
 }
 
-fn validate_shutdown_metadata(uid: Option<u32>, mode: Option<u32>, owner: Option<u32>) -> io::Result<()> {
-    if uid.is_none() || uid != owner || mode.is_none_or(|mode| mode & 0o022 != 0) {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "remote shutdown permission must be owned by the SSH user and not group/other writable; unsupported ownership metadata is denied"));
+fn detect_shutdown_platform(mut exec: impl FnMut(&str) -> io::Result<String>) -> io::Result<&'static str> {
+    let unix_error = match exec("uname -s") {
+        Ok(output) => match output.trim() {
+            "Linux" => return Ok("linux"),
+            "Darwin" => return Ok("macos"),
+            _ => format!("uname returned {output:?}"),
+        },
+        Err(error) => error.to_string(),
+    };
+    let output = exec("powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"[Environment]::OSVersion.Platform\"")
+        .map_err(|windows_error| io::Error::new(io::ErrorKind::Unsupported, format!("cannot identify remote OS through SSH: {unix_error}; {windows_error}")))?;
+    if output.trim() == "Win32NT" {
+        Ok("windows")
+    } else {
+        Err(io::Error::new(io::ErrorKind::Unsupported, format!("unsupported remote OS: {unix_error}; PowerShell returned {output:?}")))
     }
-    Ok(())
 }
 
-fn parse_shutdown_permission(bytes: &[u8]) -> io::Result<String> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Permission { allow_shutdown: bool, os: String }
-    let text = std::str::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
-    let permission: Permission = toml::from_str(text).map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
-    if !permission.allow_shutdown || !matches!(permission.os.as_str(), "linux" | "macos" | "windows") {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "remote source has not explicitly approved a supported native shutdown"));
+fn shutdown_command(os: &str) -> io::Result<&'static str> {
+    match os {
+        "linux" => Ok("/usr/bin/systemctl --no-ask-password poweroff"),
+        "macos" => Ok("/sbin/shutdown -h now"),
+        // Encoded so the fixed native shutdown script survives either cmd.exe or PowerShell as the SSH shell.
+        "windows" => Ok(concat!(
+            "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ",
+            "JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAIAAmACAAKABbAEkATwAuAFAAYQB0AGgAXQA6ADoAQwBvAG0AYgBpAG4AZQAoAFsARQBuAHYAaQByAG8AbgBtAGUAbgB0AF0AOgA6AFMAeQBzAHQAZQBtAEQAaQByAGUAYwB0AG8AcgB5ACwAJwBzAGgAdQB0AGQAbwB3AG4ALgBlAHgAZQAnACkAKQAgAC8AcwAgAC8AdAAgADAAOwAgAGUAeABpAHQAIAAkAEwAQQBTAFQARQBYAEkAVABDAE8ARABFAA==",
+        )),
+        _ => Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported remote shutdown OS")),
     }
-    Ok(permission.os)
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let value = ((chunk[0] as u32) << 16) | ((chunk.get(1).copied().unwrap_or(0) as u32) << 8) | chunk.get(2).copied().unwrap_or(0) as u32;
-        output.push(ALPHABET[((value >> 18) & 63) as usize] as char);
-        output.push(ALPHABET[((value >> 12) & 63) as usize] as char);
-        output.push(if chunk.len() > 1 { ALPHABET[((value >> 6) & 63) as usize] as char } else { '=' });
-        output.push(if chunk.len() > 2 { ALPHABET[(value & 63) as usize] as char } else { '=' });
-    }
-    output
-}
-
-fn windows_shutdown_command(path: &str, hash: &str, shutdown: bool) -> String {
-    // Only base64 path bytes and a checked digest enter this fixed script; never shell-quote user text.
-    assert!(crate::handoff::is_digest(hash));
-    let script = format!(r#"$ErrorActionPreference='Stop'
-try {{
-  $p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{path}'))
-  if ($p -match '^/[A-Za-z]:/') {{ $p=$p.Substring(1) }}
-  $p=[IO.Path]::GetFullPath($p)
-  $item=Get-Item -LiteralPath $p -Force
-  if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{ throw 'Permission marker is not a regular non-reparse file' }}
-  $ancestor=$item.Directory
-  while ($null -ne $ancestor) {{
-    if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw 'Permission marker has a reparse ancestor' }}
-    $ancestor=$ancestor.Parent
-  }}
-  $stream=[IO.File]::Open($p,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
-  try {{
-    $me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $allowed=@($me,'S-1-5-18')
-    $acl=Get-Acl -LiteralPath $p
-    if ($allowed -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) {{ throw 'Permission marker owner is not the SSH user or SYSTEM' }}
-    foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {{
-      if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and $allowed -notcontains $rule.IdentityReference.Value) {{ throw 'Permission marker grants access outside SSH user and SYSTEM; remove inherited/explicit Allow ACEs' }}
-    }}
-    $sha=[Security.Cryptography.SHA256]::Create()
-    try {{ $actual=[BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }} finally {{ $sha.Dispose() }}
-    if ($actual -ne '{hash}') {{ throw 'Permission marker changed after SFTP approval' }}
-    {native}
-  }} finally {{ $stream.Dispose() }}
-  exit 0
-}} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}
-"#, path = base64(path.as_bytes()), hash = hash,
-        native = if shutdown { "& ([IO.Path]::Combine([Environment]::SystemDirectory,'shutdown.exe')) /s /t 0; if ($LASTEXITCODE -ne 0) { throw \"Native shutdown failed: $LASTEXITCODE\" }" } else { "" });
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}", base64(&bytes))
 }
 
 #[cfg(test)]
@@ -901,28 +830,30 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_policy_rejects_injection_unknown_fields_and_unsafe_ownership() {
-        for text in ["allow_shutdown=false\nos='linux'", "allow_shutdown=true\nos='linux; touch /tmp/pwn'", "allow_shutdown=true\nos='linux'\ncommand='poweroff'"] {
-            assert!(super::parse_shutdown_permission(text.as_bytes()).is_err());
+    fn remote_shutdown_detects_native_platforms_without_a_permission_file() {
+        for (output, expected) in [("Linux\n", "linux"), ("Darwin\r\n", "macos")] {
+            assert_eq!(super::detect_shutdown_platform(|_| Ok(output.into())).unwrap(), expected);
         }
-        assert_eq!(super::parse_shutdown_permission(b"allow_shutdown=true\nos='linux'").unwrap(), "linux");
-        assert!(super::validate_shutdown_metadata(Some(10), Some(0o100600), Some(10)).is_ok());
-        assert!(super::validate_shutdown_metadata(Some(10), Some(0o100622), Some(10)).is_err());
-        assert!(super::validate_shutdown_metadata(Some(0), Some(0o100600), Some(10)).is_err());
-        assert!(super::validate_shutdown_metadata(None, None, None).is_err());
+        for git_uname in [false, true] {
+            let mut calls = 0;
+            let os = super::detect_shutdown_platform(|_| {
+                calls += 1;
+                if calls == 1 {
+                    if git_uname { Ok("MINGW64_NT-10.0\n".into()) }
+                    else { Err(std::io::Error::other("uname is unavailable")) }
+                } else { Ok("Win32NT\r\n".into()) }
+            }).unwrap();
+            assert_eq!(os, "windows");
+        }
     }
 
     #[test]
-    fn windows_native_command_encodes_untrusted_paths_as_data_only() {
-        assert_eq!(super::base64(b""), "");
-        assert_eq!(super::base64(b"f"), "Zg==");
-        assert_eq!(super::base64(b"fo"), "Zm8=");
-        assert_eq!(super::base64(b"foo"), "Zm9v");
-        let path = "/C:/Users/자료/' ; shutdown.exe /s";
-        let command = super::windows_shutdown_command(path, &"a".repeat(64), false);
-        let payload = command.strip_prefix("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ").unwrap();
-        assert!(payload.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+/=".contains(&byte)));
-        assert!(!command.contains(path));
-        assert_ne!(command, super::windows_shutdown_command(path, &"a".repeat(64), true));
+    fn remote_shutdown_rejects_unknown_platforms_and_propagates_ssh_denial() {
+        for output in ["FreeBSD", "Linux; shutdown now", "", "Linux\nDarwin"] {
+            assert_eq!(super::detect_shutdown_platform(|_| Ok(output.into())).unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+            assert!(super::shutdown_command(output).is_err());
+        }
+        let error = super::detect_shutdown_platform(|_| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "SSH execution denied"))).unwrap_err();
+        assert!(error.to_string().contains("SSH execution denied"));
     }
 }

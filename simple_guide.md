@@ -80,23 +80,12 @@ handrel handoff --wait --shutdown-source
 handrel pull --shutdown-source
 ```
 
-기본적으로 종료는 거부합니다.
+종료 옵션을 쓰지 않으면 종료를 요청하지 않습니다.
 이 PC를 종료하려면 설정의 `[handoff]`에 `allow_source_shutdown = true`도 필요합니다.
-원격 PC 종료는 **원격 사용자가 직접** 원격 폴더 루트에 `.handrel-shutdown.toml`을 준비해야 합니다.
-
-```toml
-allow_shutdown = true
-os = "linux" # 원격 PC에 맞게 linux, macos, windows 중 선택
-```
-
-이 파일은 심볼릭 링크가 아닌 일반 파일이고, 다른 사용자가 쓸 수 없게 보호해야 합니다(Unix `0600` 권장).
-Windows에서는 소유자를 SSH 사용자 또는 SYSTEM으로 지정하고, 권한 상속과 다른 허용 항목을 제거해
-SSH 사용자와 SYSTEM만 접근할 수 있게 해야 합니다.
-HandRel은 허용 파일을 자동 생성·수정하지 않습니다.
-종료 직전에 원격 허용 파일을 다시 읽어 확인합니다.
-SSH 계정에는 파일 전송 외에 고정된 OS 종료 명령을 실행할 권한과 실제 종료 권한도 있어야 합니다.
-원격 Linux에서는 `/usr/bin/systemctl --no-ask-password poweroff`, 원격 macOS에서는 `/sbin/shutdown -h now`를
-실행하므로 해당 SSH 계정이 실제로 PC를 종료할 권한도 가져야 합니다.
+원격 PC 종료는 `handrel pull --shutdown-source` 옵션과 SSH 계정의 실행·종료 권한만 있으면 됩니다.
+별도 허용 파일이나 원격 HandRel 설치는 필요하지 않습니다. 원격 OS는 자동으로 확인합니다.
+원격 Linux는 `/usr/bin/systemctl --no-ask-password poweroff`, macOS는 `/sbin/shutdown -h now`,
+Windows는 기본 `shutdown.exe /s /t 0`으로 종료를 요청하며 권한을 자동으로 높이지 않습니다.
 SFTP만 허용한 계정은 전송은 가능하지만 원격 종료는 못 합니다.
 종료 거부·실패·응답 유실은 코드 `6`으로 보고하며, 이미 검증된 파일 전송은 유지합니다.
 종료 응답을 잃어도 자동으로 다시 종료 요청하지 않습니다.

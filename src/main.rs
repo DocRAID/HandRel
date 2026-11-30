@@ -73,7 +73,7 @@ enum Commands {
         approve_initial: Option<String>,
         #[arg(long, help = "이 명령이 실행되는 동안 연결을 기다리고 일시적 실패를 재시도합니다")]
         wait: bool,
-        #[arg(long, help = "검증된 전송 완료 후 별도 허용된 원격 PC의 종료를 요청합니다")]
+        #[arg(long, help = "검증된 전송 완료 후 SSH 계정 권한으로 원격 PC의 종료를 요청합니다")]
         shutdown_source: bool,
     },
 }

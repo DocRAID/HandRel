@@ -99,25 +99,11 @@ handrel --json handoff                   # 최종 결과만 JSON으로 stdout에
 
 `--wait`는 예약 접수나 백그라운드 서비스가 아닙니다. **현재 터미널에서 계속 실행**하며
 일시적인 연결·전송 실패만 다시 시도하고, 완료하면 종료합니다. **Ctrl+C**로 중단합니다.
-터미널을 닫거나 프로세스를 종료하면 자동으로 다시 실행하지 않습니다.
-인증·서버 키 오류, 충돌, 승인 필요, 검증 실패는 기다려도 자동 해결하지 않습니다.
 
-원격 종료는 원격 폴더 루트의 `.handrel-shutdown.toml`을 **원격 사용자 본인이** 준비해야 합니다: 
-???
-
-```toml
-allow_shutdown = true
-os = "linux" # linux, macos, windows 중 실제 원격 OS
-```
-
-일반 파일이어야 하며 심볼릭 링크나 다른 사용자가 쓸 수 있는 파일은 거부합니다(Unix 권장 권한 `0600`).
-Windows에서는 허용 파일의 소유자가 SSH 사용자 또는 SYSTEM이어야 합니다.
-
-SFTP만 허용한 SSH 계정으로는 원격 종료할 수 없습니다. 해당 계정에 고정된 OS 종료 명령의 SSH 실행과
-실제 종료 권한이 필요합니다. 원격 Linux는 `/usr/bin/systemctl --no-ask-password poweroff`,
-원격 macOS는 `/sbin/shutdown -h now`를 실행하므로 SSH 계정에 해당 명령의 종료 권한이 있어야 합니다.
-전송 최종 검증 후에만 요청하며, 종료 거부·실패·응답 유실은 코드 `6`으로 별도 보고합니다.
-종료 응답을 잃어도 자동 재요청하지 않으며, 이미 검증된 전송을 취소하지 않습니다.
+원격 종료는 `handrel pull --shutdown-source`를 명시했을 때 SSH 계정 권한으로 요청합니다.
+별도 허용 파일은 필요하지 않습니다 Linux·macOS·Windows를 지원합니다.
+원격 Linux는 `/usr/bin/systemctl --no-ask-password poweroff`,
+원격 macOS는 `/sbin/shutdown -h now`, Windows는 기본 `shutdown.exe /s /t 0`을 사용합니다.
 
 종료 코드: `1` 연결·전송 실패, `2` 설정 오류, `3` 승인 필요·충돌, `4` 검증 실패,
 `5` 취소, `6` 종료 요청 문제, `130` Ctrl+C.

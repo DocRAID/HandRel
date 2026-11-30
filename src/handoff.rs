@@ -62,7 +62,7 @@ fn validate_path(path: &str) -> io::Result<()> {
         if name.is_empty() || matches!(name, "." | "..") || name.contains(['\\', '\0', ':'])
             || name.nfc().ne(name.chars()) || name.ends_with(['.', ' '])
             || name.chars().any(|character| character <= '\u{1f}' || "<>\"|?*".contains(character))
-            || matches!(name, ".handrel-transfer" | ".handrel-shutdown.toml")
+            || name == ".handrel-transfer"
             || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
             || ((stem.starts_with("COM") || stem.starts_with("LPT"))
                 && matches!(&stem[3..], "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
@@ -202,8 +202,7 @@ impl Scope {
         let relative = self.relative(path)?;
         for ancestor in Path::new(&relative).ancestors() {
             let name = ancestor.to_str().ok_or_else(|| failure(2, "non-UTF8 transfer name"))?;
-            if self.excludes.is_match(name) || self.excludes.is_match(format!("{name}/"))
-                || ancestor.file_name().is_some_and(|name| name == ".handrel-shutdown.toml") { return Ok(true); }
+            if self.excludes.is_match(name) || self.excludes.is_match(format!("{name}/")) { return Ok(true); }
         }
         validate_path(&relative)?;
         Ok(false)
@@ -366,23 +365,26 @@ fn transfer(config: &Config, config_path: &Path, scope: &Scope, store: &Store, r
             report.shutdown = record.shutdown.clone();
             return Err(failure(6, "transfer verified; shutdown for this exact source snapshot/direction was already attempted and will not be replayed"));
         }
-        let allowed = if pull { remote.shutdown_permission().map(|_| ()) } else {
+        let platform = if pull { remote.shutdown_platform().map(Some) } else {
             crate::configure::get_transfer_config(config_path).and_then(|fresh| {
                 if !fresh.handoff.allow_source_shutdown { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "fresh [handoff].allow_source_shutdown is not enabled")); }
                 if Scope::new(&fresh)?.key != scope.key { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "transfer configuration changed before source shutdown")); }
-                Ok(())
+                Ok(None)
             })
         };
-        if let Err(error) = allowed {
-            report.shutdown = Some("DENIED".into());
-            return Err(failure(6, format!("transfer verified; source shutdown denied: {error}")));
-        }
+        let platform = match platform {
+            Ok(platform) => platform,
+            Err(error) => {
+                report.shutdown = Some("DENIED".into());
+                return Err(failure(6, format!("transfer verified; source shutdown unavailable: {error}")));
+            }
+        };
         interrupted()?;
         record.shutdown = Some("UNKNOWN".into());
         record.shutdown_snapshot = Some(shutdown_snapshot);
         store.save(record).map_err(|error| failure(6, format!("transfer verified; shutdown fence durability is unknown, no native request was made: {error}")))?;
         report.shutdown = record.shutdown.clone();
-        match if pull { remote.shutdown_remote() } else { crate::platform::request_shutdown() } {
+        match if let Some(os) = platform { remote.shutdown_remote(os) } else { crate::platform::request_shutdown() } {
             Ok(()) => {
                 record.shutdown = Some("REQUESTED".into());
                 report.shutdown = record.shutdown.clone();

@@ -57,25 +57,42 @@ fn identical_initial_scopes_require_snapshot_approval() {
 }
 
 #[test]
-#[ignore = "requires ordinary-user system sshd and ssh-keygen; never grants remote shutdown permission"]
+#[ignore = "requires ordinary-user system sshd and ssh-keygen; local shutdown remains disabled"]
 fn initial_pull_and_denied_shutdown_preserve_verified_transfer() {
     let lab = Lab::new();
     fs::write(lab.root.join("remote/file"), b"remote source").unwrap();
     lab.approve("pull");
     assert_eq!(fs::read(lab.root.join("local/file")).unwrap(), b"remote source");
-    for permission in [None, Some("allow_shutdown = false\nos = \"linux\"\n")] {
-        if let Some(permission) = permission { fs::write(lab.root.join("remote/.handrel-shutdown.toml"), permission).unwrap(); }
-        fs::write(lab.root.join("remote/file"), format!("new {permission:?}")).unwrap();
-        let (code, result) = lab.cli(&["pull", "--shutdown-source"]);
-        assert_eq!(code, 6, "{result}; {}", lab.logs());
-        assert_eq!(result["state"], "COMPLETED"); assert_eq!(result["shutdown"], "DENIED");
-        assert_eq!(fs::read(lab.root.join("local/file")).unwrap(), fs::read(lab.root.join("remote/file")).unwrap());
-        assert!(!lab.root.join("local/.handrel-shutdown.toml").exists());
-    }
+    fs::write(lab.root.join("remote/.handrel-shutdown.toml"), b"ordinary user data").unwrap();
+    let (code, result) = lab.cli(&["pull"]);
+    assert_eq!(code, 0, "{result}; {}", lab.logs());
+    assert_eq!(fs::read(lab.root.join("local/.handrel-shutdown.toml")).unwrap(), b"ordinary user data");
     fs::write(lab.root.join("local/file"), b"local source").unwrap();
     let (code, result) = lab.cli(&["handoff", "--shutdown-source"]);
     assert_eq!(code, 6, "{result}; {}", lab.logs()); assert_eq!(result["shutdown"], "DENIED");
     assert_eq!(fs::read(lab.root.join("remote/file")).unwrap(), b"local source");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires native sshd and external SFTP server; SSH policy denies all actual shutdown commands"]
+fn remote_shutdown_uses_ssh_permissions_without_a_file_and_is_not_replayed() {
+    let lab = Lab::new();
+    lab.restrict_shutdown_commands();
+    fs::write(lab.root.join("remote/file"), b"remote source").unwrap();
+    lab.approve("pull");
+    assert!(!lab.root.join("shutdown.requests").exists());
+    let (code, result) = lab.cli(&["pull", "--shutdown-source"]);
+    assert_eq!(code, 6, "{result}; {}", lab.logs());
+    assert_eq!(result["state"], "COMPLETED");
+    assert!(result["error"].as_str().unwrap().contains("exited 77"));
+    assert_eq!(fs::read(lab.root.join("local/file")).unwrap(), b"remote source");
+    let requests = fs::read_to_string(lab.root.join("shutdown.requests")).unwrap();
+    assert_eq!(requests.lines().count(), 1);
+    let (code, replay) = lab.cli(&["pull", "--shutdown-source"]);
+    assert_eq!(code, 6, "{replay}; {}", lab.logs());
+    assert!(replay["error"].as_str().unwrap().contains("will not be replayed"));
+    assert_eq!(fs::read_to_string(lab.root.join("shutdown.requests")).unwrap(), requests);
 }
 
 #[test]
