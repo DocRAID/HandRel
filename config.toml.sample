@@ -1,7 +1,3 @@
-# HandRel은 이 PC에서만 실행합니다. 원격 PC에는 OpenSSH 서버와 SFTP가 필요합니다.
-# handrel handoff: 로컬 source → 원격 target
-# handrel pull: 원격 target → 로컬 source
-
 [source]
 # 로컬 working_dir의 상대 경로는 실행 디렉토리 기준입니다. path_list는 working_dir 아래 경로입니다.
 working_dir = "./workspace"
@@ -11,67 +7,38 @@ reflect_delete = false          # 실시간 sync의 삭제 반영 여부
 pending_delete_time = ""        # sync 삭제 유예: 빈 값 즉시; "30s", "5m", "1h"; 숫자만 쓰면 분
 
 [target]
-target_ip = "pc-b.example.net"
-# target_port = 22
-# 원격 서버 키를 별도 경로로 확인한 뒤 등록하세요. 생략 시 현재 사용자 홈의 .ssh/known_hosts.
+target_ip = "192.168.~.~"
+# target_port = 22  # 기본값 : 22
 # target_known_hosts = "~/.ssh/known_hosts"
 target_user = "backup"
 target_working_dir = "./files"  # 원격 SFTP 서버가 해석하는 경로
 # 로그인 방법을 선택하세요. 비어 있지 않은 비밀번호가 우선이며 실패해도 키로 전환하지 않습니다.
 # target_password = "password"
-target_ssh_key = "~/.ssh/id_ed25519" # 현재는 암호 없는 키. ~ 또는 ~/만 현재 사용자 홈으로 확장
-# SFTP 전용 권한으로 파일 전송 가능. 원격 종료를 쓸 때만 고정 OS 종료 명령의 SSH 실행 권한도 필요.
-# OpenSSH의 posix-rename@openssh.com, fsync@openssh.com 지원이 필요합니다.
+target_ssh_key = "~/.ssh/id_ed25519"
 
 [system]
-applier_thread = 3              # 로컬 백업 워커 수; 원격 전송은 단일 워커
+applier_thread = 3
 
 [backup]
 source = "./source"
 targets = ["./target1", "./target2"]
 
-# 아래 [handoff] 전체는 선택 사항입니다. 생략하면 아래 기본값을 사용합니다.
-# handrel handoff와 handrel pull은 같은 source/target 설정과 공통 Baseline을 사용합니다.
-[handoff]
-# 이 상대 경로만 설정 파일이 있는 폴더 기준입니다. 작업 폴더 밖에 두고 작업 중 지우지 마세요.
-# 이전 버전 상태·예약은 자동 이전하거나 삭제하지 않습니다.
-state_dir = "./.handrel"
 
-# handrel handoff --wait 또는 handrel pull --wait의 재연결 간격(1초~1시간).
-# --wait는 현재 터미널에서 계속 실행하며 완료 시 종료합니다. Ctrl+C로 중단합니다.
-# 숨은 프로세스·자동 실행·오프라인 예약은 만들지 않습니다.
+[handoff]
+state_dir = "./.handrel"
 reconnect_interval = "30s"
 
 # 전송 제외 패턴. 예: ["**/.cache/**", "**/node_modules/**", "**/*.swp"]
 exclude = []
-
-# 독립적으로 수정한 파일은 충돌로 멈춥니다. 현재는 "abort"만 지원합니다.
 conflict_policy = "abort"
 
 # "tracked-only": 이전에 함께 확인한 파일의 삭제만 반영. 받는 쪽이 수정했다면 충돌.
 # "none": 보내는 쪽에서 지워도 받는 쪽에서 지우지 않음.
-# 받는 쪽에만 있는 출처 불명 파일은 자동 삭제하지 않습니다.
 delete_policy = "tracked-only"
 
-# handrel handoff --shutdown-source로 전송 검증 후 이 로컬 PC의 종료를 허용할지 정합니다.
-# true와 명령 옵션이 모두 필요하며, 종료 직전에 설정을 다시 확인합니다.
-allow_source_shutdown = false
-
-# handrel pull --shutdown-source는 SSH 계정 권한으로 원격 PC의 종료를 요청합니다.
-# 위의 로컬 허용 값과는 별개이며, 원격 허용 파일은 필요하지 않습니다.
-# SSH 명령으로 원격 OS를 확인하므로 OS 확인·종료 명령 실행과 실제 종료 권한이 필요합니다.
-# SFTP 전용 계정은 파일 전송만 가능하며, 원격 종료는 사용할 수 없습니다.
+allow_source_shutdown = true
 # Linux: /usr/bin/systemctl --no-ask-password poweroff; macOS: /sbin/shutdown -h now.
-# Windows: 기본 shutdown.exe /s /t 0. 자동 권한 상승이나 강제 앱 종료는 하지 않습니다.
-# 종료 거부·실패·응답 유실은 코드 6. 검증된 전송은 유지하고 불확실한 종료를 자동 재요청하지 않습니다.
+# Windows: 기본 shutdown.exe /s /t 0.
 
 # 보호 경로는 기본 거부. true여도 권한 상승하지 않으며 일반 작업 폴더에는 false 권장.
 allow_protected_paths = false
-
-# 작업 폴더 중첩, state_dir과 작업 폴더 중첩, 심볼릭 링크·재분석 지점·특수 파일은 거부합니다.
-# 빈 폴더도 옮깁니다. 파일/폴더 종류·대소문자·유니코드 이름 충돌은 자동 해결하지 않습니다.
-# 검증은 파일 내용+폴더 구조. 시각·소유자·ACL·확장 속성·하드 링크 관계·실행 비트 보존은 보장하지 않습니다.
-# 새 임시 파일은 0600으로 만들며, 다운로드는 기존 대상의 권한을 유지합니다.
-# 전송 중 양쪽 폴더의 편집을 멈추세요. 외부 프로그램을 잠그거나 폴더 전체를 원자적으로 교체하지 않습니다.
-# 첫 전송 승인 값은 경로·방향·양쪽 내용에 묶입니다. 내용이 달라졌다면 다시 확인하세요.
-# .handrel-transfer-*.tmp는 소유권을 기록한 전송용 임시 파일입니다. 작업 중 직접 수정·삭제하지 마세요.
