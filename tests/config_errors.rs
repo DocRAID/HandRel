@@ -95,23 +95,11 @@ fn sync_reports_custom_configuration_path_before_or_after_subcommand() {
 }
 
 #[test]
-fn sync_rejects_handoff_only_configuration() {
+fn sync_rejects_incomplete_transfer_configuration() {
     let dir = TestDir::new();
     fs::write(
         dir.0.join("config.toml"),
-        r#"[device]
-name = "pc-a"
-[agent]
-state_dir = "./state"
-[peers.pc-b]
-connect = false
-[profiles.dev]
-peer = "pc-b"
-[[profiles.dev.paths]]
-id = "work"
-local_path = "./source"
-remote_path = "./target"
-"#,
+        "[handoff]\nstate_dir = \"./state\"\nreconnect_interval = \"30s\"\n",
     )
     .unwrap();
     assert_config_failure(&dir, "missing field `source`");

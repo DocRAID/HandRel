@@ -155,19 +155,36 @@ fn local_snapshot(
     roots: &[PathBuf],
     reflect_temporary: bool,
 ) -> io::Result<BTreeMap<PathBuf, PathState>> {
+    local_snapshot_filtered(roots, reflect_temporary, |_| Ok(false))
+}
+
+pub(crate) fn local_snapshot_filtered(
+    roots: &[PathBuf], reflect_temporary: bool,
+    excluded_extra: impl Fn(&Path) -> io::Result<bool>,
+) -> io::Result<BTreeMap<PathBuf, PathState>> {
     let mut snapshot = BTreeMap::new();
     for root in roots {
-        scan_local(root, reflect_temporary, true, &mut snapshot)?;
+        scan_local_filtered(root, reflect_temporary, true, &mut snapshot, &excluded_extra)?;
     }
     Ok(snapshot)
 }
 
+#[cfg(test)]
 fn scan_local(
     path: &Path,
     reflect_temporary: bool,
     allow_missing: bool,
     snapshot: &mut BTreeMap<PathBuf, PathState>,
 ) -> io::Result<()> {
+    scan_local_filtered(path, reflect_temporary, allow_missing, snapshot, &|_| Ok(false))
+}
+
+fn scan_local_filtered(
+    path: &Path, reflect_temporary: bool, allow_missing: bool,
+    snapshot: &mut BTreeMap<PathBuf, PathState>,
+    excluded_extra: &impl Fn(&Path) -> io::Result<bool>,
+) -> io::Result<()> {
+    if excluded_extra(path)? { return Ok(()); }
     if excluded(path, reflect_temporary) || snapshot.contains_key(path) {
         return Ok(());
     }
@@ -185,13 +202,13 @@ fn scan_local(
     snapshot.insert(path.to_path_buf(), state);
     if directory {
         for entry in fs::read_dir(path)? {
-            scan_local(&entry?.path(), reflect_temporary, false, snapshot)?;
+            scan_local_filtered(&entry?.path(), reflect_temporary, false, snapshot, excluded_extra)?;
         }
     }
     Ok(())
 }
 
-fn local_state(path: &Path) -> io::Result<Option<PathState>> {
+pub(crate) fn local_state(path: &Path) -> io::Result<Option<PathState>> {
     let path = validate_local_path(path)?;
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_dir() => Ok(Some(PathState::Directory)),

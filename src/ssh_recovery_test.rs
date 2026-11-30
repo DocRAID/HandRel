@@ -215,6 +215,7 @@ fn run_recovery(root: &Path) {
         },
         system: SystemConfig { applier_thread: Some(1) },
         backup: None,
+        handoff: Default::default(),
     };
     {
         let mut remote = RemoteSync::new(config.clone());

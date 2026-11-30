@@ -10,24 +10,15 @@ mod storage;
 mod ssh;
 mod handoff;
 mod session;
-mod protocol;
-mod agent;
 
 use crate::configure::{get_config, BackupConfig};
 use crate::local_recovery::{perform_backup, perform_restore};
 use crate::logging::log_init;
 use crate::remote_sync::remote_sync;
 use chrono::{Datelike, Local, Timelike};
-use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand};
-use log::{info, log, trace, warn};
-use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::option::Option;
-use std::sync::mpsc::{RecvError, Sender};
-use std::sync::{mpsc, Arc};
-use std::{fs, io, path::PathBuf, time::SystemTime};
-use walkdir::WalkDir;
+use log::{info, trace};
+use std::{io, path::PathBuf};
 
 #[derive(Parser, Debug)]
 #[command(name = "handrel")]
@@ -67,21 +58,26 @@ enum Commands {
         #[arg(short = 'a', long)]
         all: bool,
     },
-    /// Show cached peer observations and durable handoff state.
-    Status,
-    /// List durable handoff session history.
-    Sessions,
-    /// Publish a cancellation request; cannot undo an OS shutdown request.
-    Cancel { session_id: String },
-    Agent { #[command(subcommand)] command: AgentCommand },
-    Push { profile: String, #[arg(long)] to: Option<String>, #[arg(long)] approve_initial: Option<String> },
-    Pull { profile: String, #[arg(long)] from: Option<String>, #[arg(long)] approve_initial: Option<String>, #[arg(long)] wait: bool, #[arg(long)] shutdown_source: bool },
-    Handoff { profile: String, #[arg(long)] to: Option<String>, #[arg(long)] approve_initial: Option<String>, #[arg(long)] wait: bool, #[arg(long)] shutdown_source: bool },
-    Verify { profile: String },
+    /// 설정된 source 폴더를 원격 target으로 보냅니다.
+    Handoff {
+        #[arg(long, help = "화면에 표시된 최초 전송 승인 값을 지정합니다")]
+        approve_initial: Option<String>,
+        #[arg(long, help = "이 명령이 실행되는 동안 연결을 기다리고 일시적 실패를 재시도합니다")]
+        wait: bool,
+        #[arg(long, help = "검증된 전송 완료 후 파일을 보낸 이 PC의 종료를 요청합니다")]
+        shutdown_source: bool,
+    },
+    /// 원격 target의 파일을 이 PC의 source 폴더로 가져옵니다.
+    Pull {
+        #[arg(long, help = "화면에 표시된 최초 전송 승인 값을 지정합니다")]
+        approve_initial: Option<String>,
+        #[arg(long, help = "이 명령이 실행되는 동안 연결을 기다리고 일시적 실패를 재시도합니다")]
+        wait: bool,
+        #[arg(long, help = "검증된 전송 완료 후 별도 허용된 원격 PC의 종료를 요청합니다")]
+        shutdown_source: bool,
+    },
 }
 
-#[derive(Subcommand, Debug)]
-enum AgentCommand { Run, Serve { #[arg(long)] peer: String }, Install, Uninstall }
 
 fn resolve_backup(
     source: Option<PathBuf>,
@@ -118,11 +114,6 @@ fn main() -> std::process::ExitCode {
 fn run() -> io::Result<u8> {
     let cli = Cli::parse();
     let config_path = std::path::absolute(&cli.config)?;
-    if let Commands::Agent { command: AgentCommand::Serve { peer } } = &cli.command {
-        let config_path = fs::canonicalize(&config_path)?;
-        agent::serve_stdio(&configure::get_handoff_config(&config_path)?, &config_path, peer)?;
-        return Ok(0);
-    }
     let _log_handle = log_init(PathBuf::from("log/handrel.log"))?;
     trace!(
         "=============== [ Start at : {}-{}-{} {}:{}:{} ] ================",
@@ -138,28 +129,26 @@ fn run() -> io::Result<u8> {
     trace!("{:?}", &cli);
 
     let is_pull = matches!(&cli.command, Commands::Pull { .. });
-    let scheduled = matches!(&cli.command, Commands::Pull { wait: true, .. } | Commands::Handoff { wait: true, .. });
-    let shutdown_source = matches!(&cli.command, Commands::Pull { shutdown_source: true, .. } | Commands::Handoff { shutdown_source: true, .. });
     match cli.command {
-        Commands::Agent { command: AgentCommand::Run } => {
-            let config_path = fs::canonicalize(&config_path)?; agent::interrupt_handler()?;
-            agent::run(&configure::get_handoff_config(&config_path)?, &config_path)?;
-        }
-        Commands::Agent { command: command @ (AgentCommand::Install | AgentCommand::Uninstall) } => {
-            let config_path = fs::canonicalize(&config_path)?; let config = configure::get_handoff_config(&config_path)?;
-            platform::autostart(&config_path, &config.agent.state_dir, matches!(command, AgentCommand::Uninstall))
-                .map_err(|error| io::Error::new(error.kind(), format!("Agent {command:?} config={} state_dir={}: {}", config_path.display(), config.agent.state_dir.display(), logging::diagnostic(&error))))?;
-            if cli.json { println!("{}", serde_json::json!({"autostart": if matches!(command, AgentCommand::Uninstall) { "removed" } else { "installed" }, "config":config_path})); }
-            else { println!("User-login autostart {}", if matches!(command, AgentCommand::Uninstall) { "removed" } else { "installed" }); }
-        }
-        Commands::Agent { command: AgentCommand::Serve { .. } } => unreachable!(),
-        Commands::Push { profile, to, approve_initial } | Commands::Pull { profile, from: to, approve_initial, .. } | Commands::Handoff { profile, to, approve_initial, .. } => {
-            let config_path = fs::canonicalize(&config_path)?; agent::interrupt_handler()?;
-            return agent::submit(&configure::get_handoff_config(&config_path)?, &config_path, &profile, to.as_deref(), is_pull, false, approve_initial, scheduled, shutdown_source, cli.json);
-        }
-        Commands::Verify { profile } => {
-            let config_path = fs::canonicalize(&config_path)?; agent::interrupt_handler()?;
-            return agent::submit(&configure::get_handoff_config(&config_path)?, &config_path, &profile, None, false, true, None, false, false, cli.json);
+        Commands::Handoff { approve_initial, wait, shutdown_source }
+        | Commands::Pull { approve_initial, wait, shutdown_source } => {
+            let config = match configure::get_transfer_config(&config_path) {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("Error: {}", logging::diagnostic(&error));
+                    return Ok(2);
+                }
+            };
+            handoff::interrupt_handler()?;
+            return handoff::run(
+                &config,
+                &config_path,
+                is_pull,
+                approve_initial,
+                wait,
+                shutdown_source,
+                cli.json,
+            );
         }
         Commands::Backup { source, targets } => {
             let config = match get_config(&config_path) {
@@ -182,45 +171,6 @@ fn run() -> io::Result<u8> {
         }
         Commands::Sync { all } => {
             remote_sync(get_config(&config_path)?, all)?;
-        }
-        Commands::Status | Commands::Sessions => {
-            let config = configure::get_handoff_config(&config_path)?;
-            let store = session::Store::existing(&config.agent.state_dir)?;
-            let mut sessions = match &store { Some(store) => store.sessions()?, None => Vec::new() };
-            if let Some(store) = &store {
-                for session in &mut sessions {
-                    if !matches!(session.state, session::State::ShutdownRequested | session::State::Cancelled) && store.cancelled(&session.session_id)? {
-                        session.state = session::State::CancelRequested;
-                    }
-                }
-            }
-            let status = matches!(cli.command, Commands::Status);
-            let peers = match &store {
-                Some(store) if status => store.peer_status(config.peers.keys().cloned())?,
-                _ => Default::default(),
-            };
-            if cli.json {
-                let results: Vec<_> = sessions.iter().map(session::Session::result).collect();
-                let value = if status { serde_json::json!({"device":config.device.name,"peers":peers,"sessions":results}) } else { serde_json::json!(results) };
-                println!("{}", serde_json::to_string(&value).map_err(io::Error::other)?);
-            } else {
-                for (peer, observation) in peers {
-                    println!("Peer {peer}: last_seen={:?} (cached, not current online status) last_error={:?}", observation.last_seen, observation.last_error);
-                }
-                if sessions.is_empty() { println!("No handoff sessions."); }
-                for session in sessions {
-                    println!("{} {}→{} {} bytes={} changed={} deleted={} conflicts={} error={:?} shutdown={:?}",
-                        session.session_id, session.source, session.target, session.state.label(), session.bytes, session.changed, session.deleted,
-                        session.conflicts, session.last_error, session.shutdown_outcome);
-                }
-            }
-        }
-        Commands::Cancel { session_id } => {
-            let config = configure::get_handoff_config(&config_path)?;
-            let store = session::Store::existing(&config.agent.state_dir)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown session ID"))?;
-            let session = store.cancel(&session_id)?;
-            if cli.json { println!("{}", serde_json::to_string(&session.result()).map_err(io::Error::other)?); }
-            else { println!("{} {}", session.session_id, session.state.label()); }
         }
     }
 

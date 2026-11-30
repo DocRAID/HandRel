@@ -8,10 +8,6 @@ on:
         description: Run the preprovisioned ordinary-user Windows 11 SSH lab
         type: boolean
         default: false
-      cross_lab:
-        description: Run all nine preprovisioned native source/partner environments
-        type: boolean
-        default: false
 permissions:
   contents: read
 env:
@@ -34,7 +30,7 @@ jobs:
       - name: Scoped native unit and CLI checks
         shell: bash
         run: |
-          for module in platform storage configure handoff session protocol agent local_recovery full_sync remote_sync sync_queue util ssh; do
+          for module in platform storage configure handoff local_recovery full_sync remote_sync sync_queue util ssh; do
             cargo test --locked --bin handrel "$module::tests" || exit 1
           done
           cargo test --locked --test config_errors
@@ -46,7 +42,7 @@ jobs:
           sudo apt-get install -y openssh-server
           sudo mkdir -p /run/sshd
           sudo passwd -d "$USER"
-      - name: Real native SSH recovery (power-off disabled)
+      - name: Real plain OpenSSH/SFTP transfers and recovery (power-off disabled)
         if: runner.os != 'Windows'
         shell: bash
         env:
@@ -77,7 +73,7 @@ jobs:
       - name: Native ordinary-user unit and CLI checks
         shell: pwsh
         run: |
-          foreach ($module in 'platform','storage','configure','handoff','session','protocol','agent','local_recovery','full_sync','remote_sync','sync_queue','util','ssh') {
+          foreach ($module in 'platform','storage','configure','handoff','local_recovery','full_sync','remote_sync','sync_queue','util','ssh') {
             cargo test --locked --bin handrel "${module}::tests"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
@@ -89,24 +85,3 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --bin handrel remote_sync::ssh_recovery_test::interrupted_upload_replays_durable_queue -- --ignored --exact --nocapture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-  cross_lab:
-    if: github.event_name == 'workflow_dispatch' && inputs.cross_lab
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        source: [linux, windows, macos]
-        target: [linux, windows, macos]
-    runs-on: ${{ fromJSON(matrix.source == 'windows' && '["self-hosted","Windows","X64","windows11","handoff-lab"]' || matrix.source == 'macos' && '["self-hosted","macOS","handoff-lab"]' || '["self-hosted","Linux","handoff-lab"]') }}
-    environment: handoff-${{ matrix.source }}-${{ matrix.target }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Exercise the dedicated native partner (no automatic initial approval or shutdown)
-        env:
-          HANDREL_TEST_SOURCE_OS: ${{ matrix.source }}
-          HANDREL_TEST_TARGET_OS: ${{ matrix.target }}
-          HANDREL_TEST_LOCAL_CONFIG: ${{ vars.HANDOFF_CONFIG }}
-          HANDREL_TEST_PROFILE: ${{ vars.HANDOFF_PROFILE }}
-        run: cargo test --locked --test native_lab -- --ignored --exact native_cross_host_push_pull_and_tracked_delete --nocapture

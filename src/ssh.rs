@@ -42,12 +42,17 @@ fn connection_error(kind: ConnectErrorKind, message: impl std::fmt::Display) -> 
     ConnectError { kind, message: message.to_string() }
 }
 
-pub(crate) fn configuration_error(message: &str) -> ConnectError {
-    connection_error(ConnectErrorKind::Configuration, message)
-}
 
-pub(crate) fn protocol_error(error: ssh2::Error) -> ConnectError {
-    connection_error(ConnectErrorKind::Protocol, error)
+fn handshake_error(error: ssh2::Error) -> ConnectError {
+    let kind = match error.code() {
+        ssh2::ErrorCode::Session(
+            raw::LIBSSH2_ERROR_SOCKET_SEND | raw::LIBSSH2_ERROR_SOCKET_RECV
+            | raw::LIBSSH2_ERROR_SOCKET_DISCONNECT | raw::LIBSSH2_ERROR_TIMEOUT
+            | raw::LIBSSH2_ERROR_SOCKET_TIMEOUT | raw::LIBSSH2_ERROR_EAGAIN,
+        ) => ConnectErrorKind::Unavailable,
+        _ => ConnectErrorKind::Protocol,
+    };
+    connection_error(kind, error)
 }
 
 pub fn connect(endpoint: SshEndpoint<'_>) -> Result<Session, ConnectError> {
@@ -73,7 +78,7 @@ pub fn connect(endpoint: SshEndpoint<'_>) -> Result<Session, ConnectError> {
     let mut session = Session::new().map_err(|err| connection_error(Protocol, err))?;
     session.set_tcp_stream(tcp);
     session.set_timeout(30_000);
-    session.handshake().map_err(|err| connection_error(Protocol, err))?;
+    session.handshake().map_err(handshake_error)?;
     log::info!("Verifying SSH server identity before sending credentials");
     let trust_error = |error: String| connection_error(HostTrust,
         format!("SSH server identity verification failed: {error}; login authentication was not attempted"));
@@ -221,6 +226,19 @@ fn authenticate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn handshake_retries_transport_failures_but_not_protocol_or_authentication_errors() {
+        for code in [-7, -9, -13, -30, -37, -43] {
+            let error = ssh2::Error::from_errno(ssh2::ErrorCode::Session(code));
+            let classified = super::handshake_error(error);
+            assert_eq!(classified.kind, super::ConnectErrorKind::Unavailable);
+        }
+        for code in [-5, -14, -18] {
+            let error = ssh2::Error::from_errno(ssh2::ErrorCode::Session(code));
+            assert_eq!(super::handshake_error(error).kind, super::ConnectErrorKind::Protocol);
+        }
+    }
+
     #[test]
     fn rejects_nul_before_opening_sftp() {
         let session = ssh2::Session::new().unwrap();

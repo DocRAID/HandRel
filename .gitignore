@@ -5,4 +5,5 @@
 /.handrel-sync-queue.json
 /.handrel-sync-queue.tmp
 /.handrel-sync.lock
+/.handrel/
 config.toml

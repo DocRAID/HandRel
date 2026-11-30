@@ -199,7 +199,11 @@ impl ActionQueue {
 }
 
 pub(crate) fn is_internal_path(path: &Path) -> bool {
-    if path.ancestors().any(crate::handoff::owned_internal) { return true; }
+    if path.ancestors().any(|ancestor| {
+        ancestor.file_name().is_some_and(|name| name == ".handrel-shutdown.toml")
+    }) {
+        return true;
+    }
     match path.file_name().and_then(|name| name.to_str()) {
         Some(JOURNAL | LOCK | ".handrel-sync-queue.tmp") => true,
         Some(name) if name.starts_with(".handrel-download-") && name.ends_with(".tmp") => true,
