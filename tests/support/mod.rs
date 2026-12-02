@@ -44,7 +44,7 @@ allow_protected_paths = true
             .current_dir(&self.root).stdin(Stdio::null()).stdout(File::create(self.root.join("cli.out")).unwrap())
             .stderr(File::create(self.root.join("cli.err")).unwrap()).spawn().unwrap())
     }
-    pub fn finish(&self, process: &mut Process) -> (i32, serde_json::Value) {
+    pub fn finish(&mut self, process: &mut Process) -> (i32, serde_json::Value) {
         let deadline = Instant::now() + Duration::from_secs(12);
         let status = loop {
             if let Some(status) = process.0.try_wait().unwrap() { break status; }
@@ -55,8 +55,11 @@ allow_protected_paths = true
         let result = serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("CLI JSON: {error}; stdout={}; {}", String::from_utf8_lossy(&bytes), self.logs()));
         (status.code().unwrap(), result)
     }
-    pub fn cli(&self, args: &[&str]) -> (i32, serde_json::Value) { self.finish(&mut self.spawn(args)) }
-    pub fn approve(&self, direction: &str) -> serde_json::Value {
+    pub fn cli(&mut self, args: &[&str]) -> (i32, serde_json::Value) {
+        let mut process = self.spawn(args);
+        self.finish(&mut process)
+    }
+    pub fn approve(&mut self, direction: &str) -> serde_json::Value {
         let (code, initial) = self.cli(&[direction]);
         assert_eq!(code, 3, "{initial}; {}", self.logs());
         assert_eq!(initial["state"], "NEEDS_APPROVAL");
@@ -94,8 +97,17 @@ allow_protected_paths = true
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    pub fn logs(&self) -> String {
-        ["sshd.log", "cli.err"].iter().map(|name| format!("{name}: {}", fs::read_to_string(self.root.join(name)).unwrap_or_default())).collect::<Vec<_>>().join("\n")
+    pub fn logs(&mut self) -> String {
+        let address = self.server.address;
+        let pid = self.server.child.0.id();
+        let status = match self.server.child.0.try_wait() {
+            Ok(None) => "running".to_owned(),
+            Ok(Some(status)) => format!("exited ({status})"),
+            Err(error) => format!("status unavailable ({error})"),
+        };
+        let sshd = fs::read_to_string(self.root.join("sshd.log")).unwrap_or_default();
+        let cli = fs::read_to_string(self.root.join("cli.err")).unwrap_or_default();
+        format!("sshd {address} (pid {pid}): {status}\nsshd.log: {sshd}\ncli.err: {cli}")
     }
 }
 impl Drop for Lab {

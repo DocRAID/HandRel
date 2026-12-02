@@ -6,7 +6,7 @@ use support::Lab;
 #[test]
 #[ignore = "requires ordinary-user system sshd, ssh-keygen and public-key login; target runs only OpenSSH/SFTP"]
 fn direct_handoff_pull_approval_conflicts_and_tracked_deletes() {
-    let lab = Lab::new();
+    let mut lab = Lab::new();
     let payload: Vec<u8> = (0..128_000).map(|i| (i % 251) as u8).collect();
     fs::create_dir(lab.root.join("local/empty")).unwrap();
     fs::write(lab.root.join("local/자료 ' résumé.txt"), &payload).unwrap();
@@ -48,7 +48,7 @@ fn direct_handoff_pull_approval_conflicts_and_tracked_deletes() {
 #[test]
 #[ignore = "requires ordinary-user system sshd and ssh-keygen; verifies initial approval even for identical files"]
 fn identical_initial_scopes_require_snapshot_approval() {
-    let lab = Lab::new();
+    let mut lab = Lab::new();
     for side in ["local", "remote"] {
         fs::write(lab.root.join(side).join("file"), b"same contents").unwrap();
     }
@@ -59,7 +59,7 @@ fn identical_initial_scopes_require_snapshot_approval() {
 #[test]
 #[ignore = "requires ordinary-user system sshd and ssh-keygen; local shutdown remains disabled"]
 fn initial_pull_and_denied_shutdown_preserve_verified_transfer() {
-    let lab = Lab::new();
+    let mut lab = Lab::new();
     fs::write(lab.root.join("remote/file"), b"remote source").unwrap();
     lab.approve("pull");
     assert_eq!(fs::read(lab.root.join("local/file")).unwrap(), b"remote source");
@@ -77,7 +77,7 @@ fn initial_pull_and_denied_shutdown_preserve_verified_transfer() {
 #[test]
 #[ignore = "requires native sshd and external SFTP server; SSH policy denies all actual shutdown commands"]
 fn remote_shutdown_uses_ssh_permissions_without_a_file_and_is_not_replayed() {
-    let lab = Lab::new();
+    let mut lab = Lab::new();
     lab.restrict_shutdown_commands();
     fs::write(lab.root.join("remote/file"), b"remote source").unwrap();
     lab.approve("pull");
@@ -101,6 +101,8 @@ fn foreground_wait_recovers_when_plain_ssh_returns() {
     let mut lab = Lab::new();
     fs::write(lab.root.join("local/file"), b"before").unwrap(); lab.approve("handoff");
     lab.stop_server();
+    let logs = lab.logs();
+    assert!(logs.lines().next().is_some_and(|line| line.contains("exited")), "{logs}");
     fs::write(lab.root.join("local/file"), b"after reconnect").unwrap();
     let mut child = lab.spawn(&["handoff", "--wait"]);
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -122,7 +124,7 @@ fn foreground_wait_recovers_when_plain_ssh_returns() {
 #[test]
 #[ignore = "requires ordinary-user system sshd and ssh-keygen; kills the initiating CLI during a real SFTP upload"]
 fn interrupted_upload_recovers_and_preserves_independent_receiver_edit() {
-    let lab = Lab::new();
+    let mut lab = Lab::new();
     fs::write(lab.root.join("local/file"), b"baseline").unwrap(); lab.approve("handoff");
     for independent_edit in [false, true] {
         let previous = fs::read(lab.root.join("remote/file")).unwrap();
@@ -163,7 +165,7 @@ fn interrupted_upload_recovers_and_preserves_independent_receiver_edit() {
 #[ignore = "requires ordinary-user system sshd and ssh-keygen; exercises real remote symlink rejection"]
 fn remote_symlink_cannot_escape_transfer_scope() {
     use std::os::unix::fs::symlink;
-    let lab = Lab::new();
+    let mut lab = Lab::new();
     fs::write(lab.root.join("outside"), b"private sentinel").unwrap();
     fs::write(lab.root.join("local/file"), b"incoming").unwrap();
     symlink(lab.root.join("outside"), lab.root.join("remote/file")).unwrap();
@@ -179,7 +181,7 @@ fn remote_symlink_cannot_escape_transfer_scope() {
 #[test]
 #[ignore = "requires ordinary-user system sshd and ssh-keygen; verifies fatal trust/auth failures are not retried"]
 fn wait_rejects_unknown_host_and_denied_key_without_modifying_files() {
-    let lab = Lab::new();
+    let mut lab = Lab::new();
     fs::write(lab.root.join("local/file"), b"private source").unwrap();
     let hosts = fs::read(lab.root.join("known_hosts")).unwrap();
     fs::write(lab.root.join("known_hosts"), b"").unwrap();

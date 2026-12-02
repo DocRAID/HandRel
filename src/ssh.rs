@@ -64,15 +64,18 @@ pub fn connect(endpoint: SshEndpoint<'_>) -> Result<Session, ConnectError> {
     }
     let addresses = (endpoint.host, endpoint.port).to_socket_addrs()
         .map_err(|err| connection_error(Unavailable, err))?;
-    let mut last_error = io::Error::new(io::ErrorKind::NotFound, "no SSH address resolved");
+    let mut last_failure = None;
     let mut tcp = None;
     for address in addresses {
         match TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
             Ok(stream) => { tcp = Some(stream); break; }
-            Err(error) => last_error = error,
+            Err(error) => last_failure = Some((address, error)),
         }
     }
-    let tcp = tcp.ok_or_else(|| connection_error(Unavailable, last_error))?;
+    let tcp = tcp.ok_or_else(|| match last_failure {
+        Some((address, error)) => connection_error(Unavailable, format_args!("TCP connect to {address} failed: {error}")),
+        None => connection_error(Unavailable, "no SSH address resolved"),
+    })?;
     tcp.set_read_timeout(Some(Duration::from_secs(30))).map_err(|err| connection_error(Unavailable, err))?;
     tcp.set_write_timeout(Some(Duration::from_secs(30))).map_err(|err| connection_error(Unavailable, err))?;
     let mut session = Session::new().map_err(|err| connection_error(Protocol, err))?;
