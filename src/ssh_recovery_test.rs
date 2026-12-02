@@ -63,6 +63,8 @@ impl InterruptedProxy {
                     Err(err) => return Err(err),
                 }
             };
+            // macOS accept() inherits the listener's nonblocking mode.
+            client.set_nonblocking(false)?;
             // Refuse the worker's immediate reconnect, so the failed action stays queued.
             drop(listener);
             let mut upstream = TcpStream::connect_timeout(&server, Duration::from_secs(1))
