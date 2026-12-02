@@ -65,7 +65,8 @@ impl InterruptedProxy {
             };
             // Refuse the worker's immediate reconnect, so the failed action stays queued.
             drop(listener);
-            let mut upstream = TcpStream::connect_timeout(&server, Duration::from_secs(1))?;
+            let mut upstream = TcpStream::connect_timeout(&server, Duration::from_secs(1))
+                .inspect_err(|error| eprintln!("SSH recovery proxy could not connect to sshd at {server}: {error:?}"))?;
             {
                 let mut sockets = connections.lock().unwrap();
                 sockets.push(client.try_clone()?);
@@ -77,16 +78,21 @@ impl InterruptedProxy {
             let mut response_source = upstream.try_clone()?;
             let mut response_destination = client.try_clone()?;
             let response = thread::spawn(move || {
-                io::copy(&mut response_source, &mut response_destination)
+                match io::copy(&mut response_source, &mut response_destination) {
+                    Ok(bytes) => eprintln!("SSH recovery proxy sshd -> client: EOF after forwarding {bytes} bytes"),
+                    Err(error) => eprintln!("SSH recovery proxy sshd -> client: relay failed: {error:?}"),
+                }
             });
             let result = (|| {
                 let mut buffer = [0; 1024];
                 loop {
-                    let count = client.read(&mut buffer)?;
+                    let count = client.read(&mut buffer)
+                        .inspect_err(|error| eprintln!("SSH recovery proxy read from client failed: {error:?}"))?;
                     if count == 0 {
-                        return Err(io::Error::other("SSH closed before a partial upload existed"));
+                        return Err(io::Error::other("client sent EOF before a partial upload existed"));
                     }
-                    upstream.write_all(&buffer[..count])?;
+                    upstream.write_all(&buffer[..count])
+                        .inspect_err(|error| eprintln!("SSH recovery proxy write to sshd failed: {error:?}"))?;
                     for entry in fs::read_dir(&remote_dir)? {
                         let entry = entry?;
                         if entry.file_name().to_string_lossy().starts_with("payload.handrel-") {
@@ -100,9 +106,13 @@ impl InterruptedProxy {
                     thread::sleep(Duration::from_millis(2));
                 }
             })();
+            match &result {
+                Ok(bytes) => eprintln!("SSH recovery proxy client -> sshd: interrupting upload at {bytes} bytes"),
+                Err(error) => eprintln!("SSH recovery proxy client -> sshd: stopped before interruption: {error:?}"),
+            }
             let _ = client.shutdown(Shutdown::Both);
             let _ = upstream.shutdown(Shutdown::Both);
-            response.join().unwrap().ok();
+            response.join().unwrap();
             result
         });
         Self { address, stopping, sockets, worker: Some(worker) }
@@ -115,6 +125,9 @@ impl InterruptedProxy {
 
 impl Drop for InterruptedProxy {
     fn drop(&mut self) {
+        if self.worker.is_some() {
+            eprintln!("SSH recovery test is shutting down the proxy before collecting its result");
+        }
         self.stopping.store(true, Ordering::SeqCst);
         for socket in self.sockets.lock().unwrap().iter() {
             let _ = socket.shutdown(Shutdown::Both);
@@ -247,7 +260,7 @@ fn run_recovery(root: &Path) {
     );
     remote.connect().unwrap_or_else(|err| {
         panic!(
-            "private SSH authentication failed: {err}\n{}",
+            "private SSH connection through proxy failed: {err}\n{}",
             fs::read_to_string(root.join("sshd.log")).unwrap()
         )
     });
