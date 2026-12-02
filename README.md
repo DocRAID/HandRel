@@ -55,6 +55,27 @@ applier_thread = 3                      # 병렬 처리 스레드 수
 [backup]
 source = "./source"
 targets = ["./backup1", "./backup2"]
+
+[handoff]
+# 상대 state_dir는 설정 파일의 위치 기준.
+state_dir = "./.handrel"
+reconnect_interval = "30s"
+
+# 전송 제외 패턴. 예: ["**/.cache/**", "**/node_modules/**", "**/*.swp"]
+exclude = []
+conflict_policy = "abort"
+
+# "tracked-only": 이전에 함께 확인한 파일의 삭제만 반영. 받는 쪽이 수정했다면 충돌.
+# "none": 보내는 쪽에서 지워도 받는 쪽에서 지우지 않음.
+delete_policy = "tracked-only"
+
+allow_source_shutdown = true
+# Linux: /usr/bin/systemctl --no-ask-password poweroff;
+# macOS: /sbin/shutdown -h now.
+# Windows: 기본 shutdown.exe /s /t 0.
+
+# 보호 경로는 기본 거부. true여도 권한 상승하지 않으며 일반 작업 폴더에는 false 권장.
+allow_protected_paths = false
 ```
 
 - `pending_delete_time`: 빈 값은 즉시, `30s`·`5m`·`1h` 사용 가능. 단위 없는 숫자는 분
