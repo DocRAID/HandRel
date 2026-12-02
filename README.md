@@ -87,14 +87,14 @@ manifest가 없는 이전 백업은 원본에서 다시 백업해야 합니다.
 파일별 검증·교체는 하지만, 디랙토리에 lock을 걸지 않기 때문입니다.
 
 ```sh
-handrel handoff                         # 로컬 source → 원격 target
+handrel handoff                             # 로컬 source → 원격 target
 handrel handoff --approve-initial <출력된_승인_값>
-handrel pull                            # 원격 target → 로컬 source
+handrel pull                                # 원격 target → 로컬 source
 handrel pull --approve-initial <출력된_승인_값>
 handrel handoff --wait
-handrel handoff --shutdown-source        # 전송 검증 후 로컬 PC 종료 요청
-handrel pull --shutdown-source           # 전송 검증 후 원격 PC 종료 요청
-handrel --json handoff                   # 최종 결과만 JSON으로 stdout에 출력
+handrel handoff  --wait --shutdown-source   # 전송 후 로컬 PC 종료 요청
+handrel pull --shutdown-source              # 전송 검증 후 원격 PC 종료 요청
+handrel --json handoff                      # 최종 결과만 JSON으로 stdout에 출력
 ```
 
 `--wait`는 예약 접수나 백그라운드 서비스가 아닙니다. **현재 터미널에서 계속 실행**하며
@@ -102,8 +102,9 @@ handrel --json handoff                   # 최종 결과만 JSON으로 stdout에
 
 원격 종료는 `handrel pull --shutdown-source`를 명시했을 때 SSH 계정 권한으로 요청합니다.
 별도 허용 파일은 필요하지 않습니다 Linux·macOS·Windows를 지원합니다.
-원격 Linux는 `/usr/bin/systemctl --no-ask-password poweroff`,
-원격 macOS는 `/sbin/shutdown -h now`, Windows는 기본 `shutdown.exe /s /t 0`을 사용합니다.
+Linux는 `/usr/bin/systemctl --no-ask-password poweroff`,
+macOS는 `/sbin/shutdown -h now`
+Windows는 `shutdown.exe /s /t 0`
 
 종료 코드: `1` 연결·전송 실패, `2` 설정 오류, `3` 승인 필요·충돌, `4` 검증 실패,
 `5` 취소, `6` 종료 요청 문제, `130` Ctrl+C.
