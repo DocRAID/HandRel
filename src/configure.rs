@@ -516,9 +516,9 @@ mod tests {
     }
 
     #[test]
-    fn repo_config_parses() {
-        let raw = std::fs::read_to_string("config.toml").expect("config.toml");
-        let cfg: super::Config = toml::from_str(&raw).expect("valid config.toml");
+    fn repo_config_sample_parses() {
+        let raw = include_str!("../config.toml.sample");
+        let cfg: super::Config = toml::from_str(raw).expect("valid config.toml.sample");
         assert_eq!(cfg.source.pending_delete_delay().unwrap(), Duration::ZERO);
         assert!(!cfg.source.reflect_delete);
         assert_eq!(cfg.system.applier_thread, Some(3));
