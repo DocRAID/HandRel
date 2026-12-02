@@ -288,7 +288,7 @@ mod tests {
                     NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
                 ));
                 match fs::create_dir(&path) {
-                    Ok(()) => return Self(path),
+                    Ok(()) => return Self(fs::canonicalize(path).expect("canonicalize fixture directory")),
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                     Err(error) => panic!("create fixture: {error}"),
                 }
