@@ -314,6 +314,11 @@ fn checked_root(path: &Path) -> io::Result<PathBuf> {
     let mut normalized = PathBuf::new();
     for component in absolute.components() {
         match component {
+            Component::Prefix(prefix) => {
+                normalized.push(prefix.as_os_str());
+                // A drive prefix alone is not a directory; check it with its root separator.
+                continue;
+            }
             Component::CurDir => continue,
             Component::ParentDir => {
                 normalized.pop();
@@ -648,7 +653,8 @@ mod tests {
                 serde_json::to_vec(&manifest).unwrap(),
             )
             .unwrap();
-            assert!(perform_restore(backup.clone(), restored.clone()).is_err());
+            let err = perform_restore(backup.clone(), restored.clone()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert!(!restored.exists());
         }
     }
@@ -660,7 +666,8 @@ mod tests {
         let destination = fixture.path("destination");
         fs::write(&source, b"new contents").unwrap();
         fs::write(&destination, b"old contents").unwrap();
-        assert!(atomic_copy(&source, &destination, &"0".repeat(64)).is_err());
+        let err = atomic_copy(&source, &destination, &"0".repeat(64)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read(&destination).unwrap(), b"old contents");
         assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
     }
@@ -769,7 +776,8 @@ mod tests {
             };
             fs::write(backup.join(MANIFEST_NAME), serde_json::to_vec(&manifest).unwrap()).unwrap();
             let restored = fixture.path("restored");
-            assert!(perform_restore(backup.clone(), restored.clone()).is_err());
+            let err = perform_restore(backup.clone(), restored.clone()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert!(!restored.exists());
         }
     }
