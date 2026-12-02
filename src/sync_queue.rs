@@ -225,7 +225,7 @@ mod tests {
                 ID.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
-            Self(path)
+            Self(path.canonicalize().expect("canonicalize fixture directory"))
         }
     }
     impl Drop for Directory {
