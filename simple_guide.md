@@ -11,13 +11,31 @@ Linux에서는 OpenSSL을 vendored 방식으로 빌드하므로 C 컴파일러, 
 - **Handoff**: PC에서 하던 작업을 다른 PC에서 이어 하고 싶을 때 사용합니다.
 - **Sync**: PC에서 파일을 고칠 때마다 다른 PC에도 보내고 싶을 때 사용합니다.
 
+## 설정 파일 위치
+
+```sh
+handrel config path
+```
+
+파일이 없어도 사용할 설정 파일의 절대 경로가 표시됩니다. 상위 폴더를 만든 뒤
+[설정 예시](config.toml.sample)를 출력된 위치에 `config.toml`로 복사해 편집하세요.
+
+| OS | 기본 설정 파일 |
+|---|---|
+| Linux | `$XDG_CONFIG_HOME/handrel/config.toml` (미설정·빈 값·상대 경로면 `~/.config/handrel/config.toml`) |
+| macOS | `~/Library/Application Support/HandRel/config.toml` |
+| Windows | `%LOCALAPPDATA%\HandRel\config.toml` |
+
+기존 작업 폴더의 설정을 계속 쓰려면 `handrel --config ./config.toml handoff`처럼 `--config`로 지정하세요.
+지정한 경로는 `handrel --config ./config.toml config path`로 확인할 수 있습니다.
+
 ## 1. Handoff — 다른 PC에서 작업 이어 하기
 
 ### 시작 전에
 
 - 상대 PC에는 일반 OpenSSH 서버와 SFTP가 지원되어야 합니다.
 - 두 PC가 SSH로 연결할 수 있어야 하며, `--wait` 옵션은 연결이 되기까지 기다리는 옵션입니다.
-- [설정 예시](config.toml.sample)의 `[source]`, `[target]`, `[system]`을 이 PC의 `config.toml`에 적습니다.
+- 위에서 확인한 `config.toml`에 `[source]`, `[target]`, `[system]`을 설정합니다.
 - `[source]`는 **이 PC의 폴더**, `[target]`은 **접속할 원격 PC와 폴더**입니다.
 
 ### 1.1 이 PC의 파일을 원격 PC로 보내기
@@ -78,7 +96,7 @@ handrel pull --shutdown-source
 ### 시작 전에
 
 - **Sync는 받는 PC(target)에는 HandRel을 설치하지 않아도 됩니다.**
-- **보내는 PC에서만** [설정 예시](config.toml.sample)의 `[source]`, `[target]`, `[system]`을 참고해 `config.toml`을 준비합니다.
+- **보내는 PC에서만** 위에서 확인한 `config.toml`에 `[source]`, `[target]`, `[system]`을 설정합니다.
 
 > Handoff와 Sync 모두 명령을 실행하는 PC에서 직접 SSH/SFTP로 연결합니다.
 

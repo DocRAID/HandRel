@@ -18,14 +18,18 @@ use crate::remote_sync::remote_sync;
 use chrono::{Datelike, Local, Timelike};
 use clap::{Parser, Subcommand};
 use log::{info, trace};
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "handrel")]
 #[command(about = "Multipurpose backup tools", long_about = None)]
 struct Cli {
-    #[arg(long, global = true, default_value = "config.toml")]
-    config: PathBuf,
+    /// 기본 경로 대신 사용할 설정 파일
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
     #[arg(long, global = true)]
     json: bool,
 
@@ -35,6 +39,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// 설정 파일 위치를 확인합니다.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     /// 백업을 수행합니다.      example: backup --source </temp/source> --targets </temp/backup> </temp/backup2..>
     Backup {
         /// 원본 디렉토리
@@ -78,6 +87,43 @@ enum Commands {
     },
 }
 
+#[derive(Subcommand, Debug)]
+enum ConfigCommand {
+    /// 파일이 없어도 사용할 설정 파일의 절대 경로를 출력합니다.
+    Path,
+}
+
+fn resolve_config_path(explicit: Option<&Path>) -> io::Result<PathBuf> {
+    if let Some(path) = explicit {
+        return std::path::absolute(path);
+    }
+
+    #[cfg(target_os = "macos")]
+    let directory = crate::platform::home_dir()?.join("Library/Application Support/HandRel");
+    #[cfg(windows)]
+    let directory = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "LOCALAPPDATA must be an absolute path to locate config.toml, or use --config PATH",
+            )
+        })?
+        .join("HandRel");
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let directory = match std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        Some(path) => path,
+        None => crate::platform::home_dir()?.join(".config"),
+    }
+    .join("handrel");
+
+    std::path::absolute(directory.join("config.toml"))
+}
+
 
 fn resolve_backup(
     source: Option<PathBuf>,
@@ -113,27 +159,37 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> io::Result<u8> {
     let cli = Cli::parse();
-    let config_path = std::path::absolute(&cli.config)?;
-    let _log_handle = log_init(PathBuf::from("log/handrel.log"))?;
-    trace!(
-        "=============== [ Start at : {}-{}-{} {}:{}:{} ] ================",
-        Local::now().year(),
-        Local::now().month(),
-        Local::now().day(),
-        Local::now().hour(),
-        Local::now().minute(),
-        Local::now().second()
-    );
-
-    info!("HandRel started.");
-    trace!("{:?}", &cli);
+    let config_path = || resolve_config_path(cli.config.as_deref());
+    let _log_handle = if matches!(&cli.command, Commands::Config { .. }) {
+        None
+    } else {
+        let handle = log_init(PathBuf::from("log/handrel.log"))?;
+        trace!(
+            "=============== [ Start at : {}-{}-{} {}:{}:{} ] ================",
+            Local::now().year(),
+            Local::now().month(),
+            Local::now().day(),
+            Local::now().hour(),
+            Local::now().minute(),
+            Local::now().second()
+        );
+        info!("HandRel started.");
+        trace!("{:?}", &cli);
+        Some(handle)
+    };
 
     let is_pull = matches!(&cli.command, Commands::Pull { .. });
     match cli.command {
+        Commands::Config { command: ConfigCommand::Path } => {
+            println!("{}", config_path()?.display());
+        }
         Commands::Handoff { approve_initial, wait, shutdown_source }
         | Commands::Pull { approve_initial, wait, shutdown_source } => {
-            let config = match configure::get_transfer_config(&config_path) {
-                Ok(config) => config,
+            let (config_path, config) = match config_path().and_then(|path| {
+                let config = configure::get_transfer_config(&path)?;
+                Ok((path, config))
+            }) {
+                Ok(loaded) => loaded,
                 Err(error) => {
                     eprintln!("Error: {}", logging::diagnostic(&error));
                     return Ok(2);
@@ -151,7 +207,7 @@ fn run() -> io::Result<u8> {
             );
         }
         Commands::Backup { source, targets } => {
-            let config = match get_config(&config_path) {
+            let config = match config_path().and_then(|path| get_config(&path)) {
                 Ok(config) => Some(config),
                 Err(_) if source.is_some() && targets.is_some() => None,
                 Err(err) => return Err(err),
@@ -170,7 +226,7 @@ fn run() -> io::Result<u8> {
             perform_restore(backup_path, restore_to)?;
         }
         Commands::Sync { all } => {
-            remote_sync(get_config(&config_path)?, all)?;
+            remote_sync(get_config(&config_path()?)?, all)?;
         }
     }
 

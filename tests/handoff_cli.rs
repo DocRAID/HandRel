@@ -70,7 +70,7 @@ fn transfer_commands_report_real_configuration_errors_without_mutation() {
         let fixture = Fixture::new();
         for contents in [None, Some("[source\n"), Some("[handoff]\nreconnect_interval = \"1s\"\n")] {
             if let Some(contents) = contents { fs::write(fixture.0.join("config.toml"), contents).unwrap(); }
-            let output = fixture.run(&["--json", command]);
+            let output = fixture.run(&["--config", "config.toml", "--json", command]);
             assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains("config.toml"), "{stderr}");
@@ -87,7 +87,7 @@ fn transfer_commands_report_real_configuration_errors_without_mutation() {
 fn offline_transfer_fails_instead_of_claiming_a_reservation() {
     let fixture = Fixture::new(); fixture.offline_config();
     for command in ["handoff", "pull"] {
-        let output = fixture.run(&["--json", command]);
+        let output = fixture.run(&["--config", "config.toml", "--json", command]);
         assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
         let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["state"], "FAILED"); assert_eq!(result["direction"], command);
@@ -99,7 +99,7 @@ fn offline_transfer_fails_instead_of_claiming_a_reservation() {
 #[test]
 fn foreground_wait_stays_alive_until_ctrl_c_and_preserves_source() {
     let fixture = Fixture::new(); fixture.offline_config();
-    let child = Command::new(env!("CARGO_BIN_EXE_handrel")).args(["--json", "handoff", "--wait"]).current_dir(&fixture.0)
+    let child = Command::new(env!("CARGO_BIN_EXE_handrel")).args(["--config", "config.toml", "--json", "handoff", "--wait"]).current_dir(&fixture.0)
         .stdin(Stdio::null()).stdout(fs::File::create(fixture.0.join("out")).unwrap()).stderr(fs::File::create(fixture.0.join("err")).unwrap()).spawn().unwrap();
     struct Child(std::process::Child);
     impl Drop for Child { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }

@@ -17,15 +17,33 @@ impl TestDir {
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
+        #[cfg(unix)]
+        let path = fs::canonicalize(path).unwrap();
         Self(path)
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_handrel"))
+    fn config_path(&self) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        let path = "Library/Application Support/HandRel/config.toml";
+        #[cfg(windows)]
+        let path = r"AppData\Local\HandRel\config.toml";
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let path = ".config/handrel/config.toml";
+        self.0.join(path)
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_handrel"));
+        command
             .current_dir(&self.0)
-            .args(args)
-            .output()
-            .unwrap()
+            .env("HOME", &self.0)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("LOCALAPPDATA", self.0.join("AppData").join("Local"));
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().unwrap()
     }
 }
 
@@ -50,7 +68,7 @@ fn assert_config_failure(dir: &TestDir, cause: &str) {
         assert!(!output.status.success(), "{args:?} unexpectedly succeeded");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(cause), "{stderr}");
-        assert!(stderr.contains(dir.0.join("config.toml").to_str().unwrap()), "{stderr}");
+        assert!(stderr.contains(dir.config_path().to_str().unwrap()), "{stderr}");
         assert!(stderr.contains(&format!("platform={}/{}", std::env::consts::OS, std::env::consts::ARCH)), "{stderr}");
         assert!(stderr.contains("kind="), "{stderr}");
     }
@@ -59,20 +77,23 @@ fn assert_config_failure(dir: &TestDir, cause: &str) {
 #[test]
 fn sync_rejects_missing_configuration() {
     let dir = TestDir::new();
+    fs::write(dir.0.join("config.toml"), "[source\n").unwrap();
     assert_config_failure(&dir, "Cannot read configuration");
 }
 
 #[test]
 fn sync_rejects_malformed_configuration() {
     let dir = TestDir::new();
-    fs::write(dir.0.join("config.toml"), "[source\n").unwrap();
+    let config = dir.config_path();
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(config, "[source\n").unwrap();
     assert_config_failure(&dir, "Cannot parse configuration");
 }
 
 #[test]
 fn sync_rejects_unreadable_configuration() {
     let dir = TestDir::new();
-    fs::create_dir(dir.0.join("config.toml")).unwrap();
+    fs::create_dir_all(dir.config_path()).unwrap();
     assert_config_failure(&dir, "Cannot read configuration");
 }
 
@@ -90,15 +111,59 @@ fn sync_reports_custom_configuration_path_before_or_after_subcommand() {
         assert!(!output.status.success(), "{args:?} unexpectedly succeeded");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("Cannot parse configuration"), "{stderr}");
-        assert!(stderr.contains(dir.0.join(config).to_str().unwrap()), "{stderr}");
+        let expected = std::path::absolute(dir.0.join(config)).unwrap();
+        assert!(stderr.contains(expected.to_str().unwrap()), "{stderr}");
+    }
+}
+
+fn assert_reported_path(output: Output, expected: &Path) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(Path::new(stdout.trim_end_matches(['\r', '\n'])), expected);
+}
+
+#[test]
+fn config_path_reports_default_and_override_without_creating_files() {
+    let dir = TestDir::new();
+    let custom = "settings/custom config.toml";
+    for (args, expected) in [
+        (vec!["config", "path"], dir.config_path()),
+        (vec!["--config", custom, "config", "path"], dir.0.join(custom)),
+        (vec!["config", "path", "--config", custom], dir.0.join(custom)),
+    ] {
+        assert_reported_path(dir.run(&args), &expected);
+    }
+    assert!(fs::read_dir(&dir.0).unwrap().next().is_none());
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+#[test]
+fn config_path_uses_only_absolute_xdg_config_home() {
+    let dir = TestDir::new();
+    let xdg = dir.0.join("xdg config");
+    for (value, expected) in [
+        (xdg.as_path(), xdg.join("handrel/config.toml")),
+        (Path::new("relative"), dir.config_path()),
+        (Path::new(""), dir.config_path()),
+    ] {
+        let output = dir.command()
+            .env("XDG_CONFIG_HOME", value)
+            .args(["config", "path"])
+            .output()
+            .unwrap();
+        assert_reported_path(output, &expected);
     }
 }
 
 #[test]
 fn sync_rejects_incomplete_transfer_configuration() {
     let dir = TestDir::new();
+    let config = dir.config_path();
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
     fs::write(
-        dir.0.join("config.toml"),
+        config,
         "[handoff]\nstate_dir = \"./state\"\nreconnect_interval = \"30s\"\n",
     )
     .unwrap();
@@ -157,8 +222,10 @@ fn explicit_local_backup_and_restore_ignore_invalid_configuration() {
 fn configured_backup_resolves_defaults_and_explicit_overrides() {
     let dir = TestDir::new();
     write_source(&dir.0);
+    let config = dir.config_path();
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
     fs::write(
-        dir.0.join("config.toml"),
+        config,
         r#"[source]
 reflect_temporary_file = false
 reflect_delete = false
@@ -186,7 +253,9 @@ fn configured_backup_accepts_custom_path_before_or_after_subcommand() {
         let dir = TestDir::new();
         write_source(&dir.0);
         fs::create_dir(dir.0.join("settings")).unwrap();
-        fs::write(dir.0.join("config.toml"), "[source\n").unwrap();
+        let default = dir.config_path();
+        fs::create_dir_all(default.parent().unwrap()).unwrap();
+        fs::write(default, "[source\n").unwrap();
         fs::write(
             dir.0.join("settings/custom config.toml"),
             r#"[source]

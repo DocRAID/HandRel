@@ -25,6 +25,7 @@ targets = ["./target1", "./target2"]
 
 
 [handoff]
+# 상대 state_dir는 설정 파일의 위치 기준.
 state_dir = "./.handrel"
 reconnect_interval = "30s"
 

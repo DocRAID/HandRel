@@ -190,7 +190,10 @@ pub(crate) fn get_transfer_config(path: &Path) -> io::Result<Config> {
     })?;
     for obsolete in ["device", "agent", "peers", "profiles"] {
         if value.get(obsolete).is_some() {
-            return Err(config_error(format!("obsolete [{obsolete}] configuration; use [source], [target], and [handoff]")));
+            return Err(config_error(format!(
+                "Invalid configuration {}: obsolete [{obsolete}] configuration; use [source], [target], and [handoff]",
+                path.display()
+            )));
         }
     }
     let mut config: Config = value.try_into().map_err(|err| {
@@ -705,7 +708,9 @@ mod tests {
         let fixture = HandoffFixture::new();
         let text = fixture.text();
         for old in ["device", "agent", "peers", "profiles"] {
-            assert!(fixture.load(&format!("{text}\n[{old}]\n")).is_err());
+            let error = fixture.load(&format!("{text}\n[{old}]\n")).unwrap_err().to_string();
+            assert!(error.contains(&format!("obsolete [{old}]")), "{error}");
+            assert!(error.contains(fixture.root.join("handoff.toml").to_str().unwrap()), "{error}");
         }
         for setting in ["typo = true", "conflict_policy = 'overwrite'", "delete_policy = 'all'", "exclude = ['[']", "exclude = ['']", "reconnect_interval = '0s'", "reconnect_interval = '999ms'", "reconnect_interval = '3601s'", "reconnect_interval = 'bad'"] {
             assert!(fixture.load(&format!("{text}\n{setting}")).is_err(), "accepted {setting}");

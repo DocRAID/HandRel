@@ -20,9 +20,13 @@ P2P 형식의 파일 백업·복원 및 **작업 인계(Handoff)** 를 지원하
 
 ## Setting-Guide
 
-> 로컬 백업·복원만 쓴다면 경로를 CLI 인자로 지정해 설정 없이 사용할 수 있습니다.
+| OS | 기본 설정 파일 |
+|---|---|
+| Linux | `$XDG_CONFIG_HOME/handrel/config.toml` (미설정·빈 값·상대 경로면 `~/.config/handrel/config.toml`) |
+| macOS | `~/Library/Application Support/HandRel/config.toml` |
+| Windows | `%LOCALAPPDATA%\HandRel\config.toml` |
 
-기본 설정은 실행 디렉토리의 `config.toml`이며 `--config <PATH>`로 다른 파일을 지정합니다.
+> 로컬 백업·복원만 쓴다면 경로를 CLI 인자로 지정해 설정 없이 사용할 수 있습니다.
 
 - 원격 동기화 설정 : `[source]`, `[target]`, `[system]`
 - 로컬 백업 설정 :  `[backup]`
