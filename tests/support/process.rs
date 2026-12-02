@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct Process(pub Child);
@@ -37,8 +38,19 @@ pub fn ssh_path(path: &Path) -> String {
 }
 pub fn sftp_path(path: &Path) -> String { let text = path_text(path); if cfg!(windows) { format!("/{}", text.replace('\\', "/")) } else { text } }
 pub fn sandbox(prefix: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("handrel {prefix}-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
-    fs::create_dir(&root).unwrap(); let root = fs::canonicalize(root).unwrap();
+    static NEXT_SANDBOX: AtomicU64 = AtomicU64::new(0);
+    let parent = std::env::temp_dir();
+    let pid = std::process::id();
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = loop {
+        let id = NEXT_SANDBOX.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("handrel {prefix}-{pid}-{timestamp}-{id}"));
+        match fs::create_dir(&path) {
+            Ok(()) => break fs::canonicalize(path).unwrap(),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("create sandbox {}: {error}", path.display()),
+        }
+    };
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap(); }
     #[cfg(windows)] {
         let output = Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().unwrap(); assert!(output.status.success());
@@ -48,6 +60,32 @@ pub fn sandbox(prefix: &str) -> PathBuf {
     }
     root
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::Barrier;
+
+    #[test]
+    fn parallel_sandboxes_are_distinct() {
+        let start = Barrier::new(4);
+        let roots: HashSet<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| {
+                    start.wait();
+                    sandbox("parallel")
+                }))
+                .collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        for root in &roots {
+            fs::remove_dir(root).unwrap();
+        }
+        assert_eq!(roots.len(), 4, "parallel callers must not share a sandbox");
+    }
+}
+
 pub fn checked(mut command: Command) {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut process = Process(command.spawn().unwrap()); let deadline = Instant::now() + Duration::from_secs(15);
