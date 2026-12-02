@@ -1199,6 +1199,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir(&directory).unwrap();
+        let directory = directory.canonicalize().expect("canonicalize fixture directory");
         let path = directory.join("file");
         std::fs::write(&path, b"original").unwrap();
         let state = PathState::File(calculate_hash(&path).unwrap());
