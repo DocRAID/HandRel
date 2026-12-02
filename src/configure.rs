@@ -621,9 +621,13 @@ mod tests {
 
     impl HandoffFixture {
         fn new() -> Self {
+            Self::new_in(std::env::temp_dir())
+        }
+
+        fn new_in(parent: std::path::PathBuf) -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(0);
-            let root = std::env::temp_dir().join(format!(
+            let root = parent.join(format!(
                 "handrel-config-{}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
@@ -668,7 +672,12 @@ mod tests {
 
     #[test]
     fn direct_defaults_normalize_without_creating_paths() {
-        let fixture = HandoffFixture::new();
+        // macOS can put temp_dir() under the protected /private/var.
+        let fixture = if cfg!(target_os = "macos") {
+            HandoffFixture::new_in(crate::platform::home_dir().unwrap())
+        } else {
+            HandoffFixture::new()
+        };
         let config = fixture.load(&fixture.text()).unwrap();
         assert_eq!(config.handoff.state_dir, fixture.root.join("state"));
         assert_eq!(config.handoff.reconnect_delay().unwrap(), Duration::from_secs(30));
@@ -681,6 +690,7 @@ mod tests {
         let raw = fixture.text();
         let config = fixture.load(raw.split("[handoff]").next().unwrap()).unwrap();
         assert_eq!(config.handoff.state_dir, fixture.root.join(".handrel"));
+        assert!(!config.handoff.state_dir.exists());
         assert!(super::get_config(&fixture.root.join("handoff.toml")).is_ok());
     }
 
