@@ -158,6 +158,32 @@ fn config_path_uses_only_absolute_xdg_config_home() {
 }
 
 #[test]
+fn named_profiles_select_independent_settings_and_reject_path_traversal() {
+    let dir = TestDir::new();
+    let profiles = dir.config_path().parent().unwrap().join("profiles");
+    assert_reported_path(dir.run(&["--profile", "회사", "config", "path"]), &profiles.join("회사/config.toml"));
+    assert!(!profiles.exists());
+    write_source(&dir.0);
+    for name in ["home", "회사"] {
+        let folder = profiles.join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("config.toml"), format!(
+            "[source]\nreflect_temporary_file=false\nreflect_delete=false\n[target]\n[system]\n[backup]\nsource='source'\ntargets=['backup-{name}']"
+        )).unwrap();
+    }
+    let output = dir.run(&["config", "profiles"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8(output.stdout).unwrap().lines().collect::<Vec<_>>(), ["home", "회사"]);
+    assert_success(dir.run(&["backup", "--profile", "회사"]));
+    assert_restored(&dir, "backup-회사", "restore");
+    assert!(!dir.0.join("backup-home").exists());
+    for name in ["..", "../home", "a/b", "a\\b", "C:root", ""] {
+        assert_eq!(dir.run(&["--profile", name, "config", "path"]).status.code(), Some(2));
+    }
+    assert_eq!(dir.run(&["--profile", "home", "--config", "custom", "config", "path"]).status.code(), Some(2));
+}
+
+#[test]
 fn sync_rejects_incomplete_transfer_configuration() {
     let dir = TestDir::new();
     let config = dir.config_path();

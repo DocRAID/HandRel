@@ -4,6 +4,39 @@ use std::time::{Duration, Instant};
 use support::Lab;
 
 #[test]
+#[ignore = "requires local OpenSSH; tests the core without terminal I/O"]
+fn core_cancellation_during_upload_preserves_destination_and_allows_resume() {
+    use handrel::{run_transfer, Direction, Event, Job, TransferOptions, TransferState};
+    use std::sync::{Arc, Mutex};
+    let lab = Lab::new();
+    let config = lab.root.join("config.toml");
+    let data = vec![71u8; 192 * 1024];
+    fs::write(lab.root.join("local/data"), &data).unwrap();
+    fs::write(lab.root.join("remote/data"), b"old").unwrap();
+    let run = |approval, job: &Job| run_transfer(&config, Direction::Handoff,
+        TransferOptions { approve_initial: approval, ..Default::default() }, job).unwrap();
+    let initial = run(None, &Job::default());
+    assert_eq!(initial.state, TransferState::NeedsApproval);
+    let token = Job::default();
+    let interrupted = token.clone().with_observer(move |event| {
+        if matches!(event, Event::Bytes { .. }) { token.cancel(); }
+    });
+    let report = run(initial.approval_digest.as_deref(), &interrupted);
+    assert_eq!(report.state, TransferState::Cancelled);
+    assert_eq!(fs::read(lab.root.join("remote/data")).unwrap(), b"old");
+    let progress = Arc::new(Mutex::new(Vec::new()));
+    let events = progress.clone();
+    let resumed = Job::default().with_observer(move |event| {
+        if let Event::Progress { path, completed, total } = event {
+            events.lock().unwrap().push((path.to_owned(), completed, total));
+        }
+    });
+    assert_eq!(run(None, &resumed).state, TransferState::Completed);
+    assert_eq!(*progress.lock().unwrap(), vec![("data".into(), 1, 1)]);
+    assert_eq!(fs::read(lab.root.join("remote/data")).unwrap(), data);
+}
+
+#[test]
 #[ignore = "requires ordinary-user system sshd, ssh-keygen and public-key login; target runs only OpenSSH/SFTP"]
 fn direct_handoff_pull_approval_conflicts_and_tracked_deletes() {
     let mut lab = Lab::new();

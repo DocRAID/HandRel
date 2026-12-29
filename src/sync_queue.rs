@@ -73,7 +73,10 @@ impl ActionQueue {
             user: config.target.target_user.clone(),
             root: config.target.target_working_dir.clone(),
         };
-        Self::open_at(&std::env::current_dir()?, destination)
+        match &config.sync_directory {
+            Some(directory) => Self::open_at(directory, destination),
+            None => Self::open_at(&std::env::current_dir()?, destination),
+        }
     }
 
     fn open_at(directory: &Path, destination: Destination) -> io::Result<Self> {

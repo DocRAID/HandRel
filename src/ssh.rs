@@ -92,7 +92,7 @@ pub fn connect(endpoint: SshEndpoint<'_>) -> Result<Session, ConnectError> {
     })?;
     let (key, _) = session.host_key().ok_or_else(|| trust_error("server did not provide a host key".into()))?;
     check_known_host(&hosts, endpoint.host, endpoint.port, key).map_err(|err| trust_error(err.to_string()))?;
-    authenticate(&session, endpoint.user, endpoint.host, endpoint.authentication)
+    authenticate(&session, endpoint)
         .map_err(|err| connection_error(Authentication, err))?;
     session.set_keepalive(true, 30);
     Ok(session)
@@ -201,18 +201,23 @@ unsafe fn session_error(
         ),
     )
 }
-fn authenticate(
-    session: &Session,
-    user: &str,
-    host: &str,
-    authentication: SshAuthentication<'_>,
-) -> io::Result<()> {
+fn authenticate(session: &Session, endpoint: SshEndpoint<'_>) -> io::Result<()> {
+    let SshEndpoint { user, host, port, authentication, .. } = endpoint;
     let (result, method, setting) = match authentication {
         SshAuthentication::Password(password) => (
             session.userauth_password(user, password),
             "password",
             "target_password",
         ),
+        SshAuthentication::Keyring => {
+            // Use only the endpoint that passed host verification, never a separate lookup target.
+            let password = crate::credentials::get_password(host, port, user)?;
+            (
+                session.userauth_password(user, &password),
+                "password",
+                "target_use_keyring",
+            )
+        }
         SshAuthentication::PrivateKey(key) => (
             session.userauth_pubkey_file(user, None, key.as_ref(), None),
             "private-key",
@@ -222,7 +227,7 @@ fn authenticate(
     result.map_err(|err| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("SSH {method} authentication failed for {user}@{host} using {setting}: {err}"),
+            format!("SSH {method} authentication failed for {user}@{host} using {setting}: {:?}", err.code()),
         )
     })
 }

@@ -8,11 +8,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+const CANCEL_POLL: Duration = Duration::from_millis(250);
 const FILE_DEBOUNCE: Duration = Duration::from_millis(400);
 const RENAME_PAIR_WAIT: Duration = Duration::from_millis(500);
 
@@ -43,21 +44,16 @@ struct PendingRename {
     deadline: Instant,
 }
 
-pub fn remote_sync(config: Config, all: bool) -> std::io::Result<()> {
-    let running = Arc::new(AtomicBool::new(true));
-    let initial_phase = Arc::new(AtomicBool::new(all));
-    {
-        let running = Arc::clone(&running);
-        let initial_phase = Arc::clone(&initial_phase);
-        ctrlc::set_handler(move || {
-            if initial_phase.load(Ordering::SeqCst) {
-                // A blocking stdin prompt cannot participate in graceful watcher shutdown.
-                std::process::exit(130);
-            }
-            running.store(false, Ordering::SeqCst);
-        })
-        .map_err(std::io::Error::other)?;
-    }
+/// Watch for local changes until cancelled. Supplying a chooser performs an
+/// initial two-sided comparison before processing buffered watcher events.
+pub fn remote_sync(
+    config: Config,
+    job: &crate::Job,
+    initial: Option<&mut crate::ChooseSync<'_>>,
+) -> std::io::Result<()> {
+    job.check()?;
+    let all = initial.is_some();
+    let running = job.running();
     let delete_delay = config
         .source
         .pending_delete_delay()
@@ -69,46 +65,50 @@ pub fn remote_sync(config: Config, all: bool) -> std::io::Result<()> {
         ));
     }
     let queue = Arc::new(Mutex::new(queue));
-    let roots = listen_paths(&config)
-        .into_iter()
-        .map(|path| {
-            if all {
-                validate_local_path(&path)
-            } else {
-                Ok(path)
-            }
-        })
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let mut remote = RemoteSync::new(config.clone());
+    let mut roots = listen_paths(&config);
+    let source = Arc::new(config.source.clone());
+    let mut remote = RemoteSync::new(config, job.clone());
     if all {
-        remote.connect().map_err(|err| {
-            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, err.to_string())
-        })?;
+        for root in &mut roots {
+            job.check()?;
+            *root = validate_local_path(root)?;
+        }
+        connect(&mut remote)?;
     }
+    job.check()?;
     let (action_sender, action_receiver) = mpsc::channel();
     let (ready_sender, ready_receiver) = mpsc::channel();
-    let source = Arc::new(config.source.clone());
-    let mut listeners = Vec::new();
+    let mut listeners = Vec::with_capacity(roots.len());
     for dir in &roots {
         let dir = dir.clone();
         let sender = action_sender.clone();
-        let ready = all.then(|| ready_sender.clone());
+        let ready = ready_sender.clone();
         let source = Arc::clone(&source);
-        let running = Arc::clone(&running);
+        let job = job.clone();
         listeners.push(thread::spawn(move || {
-            watch_loop(sender, dir, source, running, ready)
+            watch_loop(sender, dir, source, job, all, ready)
         }));
     }
     drop(action_sender);
     drop(ready_sender);
-    let initial_result = if all {
+    let mut registering = roots.len();
+    let initial_result = if let Some(choose) = initial {
         (|| {
-            for _ in &roots {
-                ready_receiver
-                    .recv()
-                    .map_err(|_| std::io::Error::other("watcher stopped before registration"))??;
+            while registering > 0 {
+                job.check()?;
+                match ready_receiver.recv_timeout(CANCEL_POLL) {
+                    Ok(result) => {
+                        result?;
+                        registering -= 1;
+                    }
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        job.check()?;
+                        return Err(std::io::Error::other("watcher stopped before registration"));
+                    }
+                }
             }
-            crate::full_sync::run(&remote, &roots, &config.source)
+            crate::full_sync::run(&remote, &roots, &source, choose)
         })()
     } else {
         Ok(BTreeMap::new())
@@ -123,8 +123,8 @@ pub fn remote_sync(config: Config, all: bool) -> std::io::Result<()> {
             return Err(err);
         }
     };
-    initial_phase.store(false, Ordering::SeqCst);
-    let (wake_sender, wake_receiver) = mpsc::channel();
+    // Wakeups are hints; the durable queue, not the channel, holds the work.
+    let (wake_sender, wake_receiver) = mpsc::sync_channel(1);
     let worker_queue = Arc::clone(&queue);
     let worker_running = Arc::clone(&running);
     let worker = thread::spawn(move || {
@@ -138,8 +138,8 @@ pub fn remote_sync(config: Config, all: bool) -> std::io::Result<()> {
         queue,
         wake_sender,
         failure: None,
-        reflect_delete: config.source.reflect_delete,
-        reflect_temp: config.source.reflect_temporary_file,
+        reflect_delete: source.reflect_delete,
+        reflect_temp: source.reflect_temporary_file,
         delete_delay,
         debounce: HashMap::new(),
         pending_delete: HashMap::new(),
@@ -149,13 +149,29 @@ pub fn remote_sync(config: Config, all: bool) -> std::io::Result<()> {
     };
     if all {
         for action in action_receiver.try_iter() {
-            if !suppress_initial_action(&action, &mut synchronized) {
+            if !suppress_initial_action(&action, &mut synchronized, job) {
                 controller.ingest(action);
+            }
+            if job.is_cancelled() {
+                break;
             }
         }
     }
     drop(synchronized);
+    // Ordinary sync can keep replaying the journal while a watcher retries
+    // registration. Only announce readiness once all roots are observed.
+    let mut watching = false;
     while controller.running.load(Ordering::SeqCst) {
+        if !watching {
+            registering -= ready_receiver.try_iter().count();
+            if registering == 0 {
+                watching = true;
+                job.emit(crate::Event::Watching);
+                if job.is_cancelled() {
+                    break;
+                }
+            }
+        }
         match action_receiver.recv_timeout(controller.next_wait()) {
             Ok(action) => controller.ingest(action),
             Err(RecvTimeoutError::Timeout) => {}
@@ -164,6 +180,7 @@ pub fn remote_sync(config: Config, all: bool) -> std::io::Result<()> {
         controller.flush_due(Instant::now());
     }
     controller.running.store(false, Ordering::SeqCst);
+    let _ = controller.wake_sender.try_send(true);
     for listener in listeners {
         listener
             .join()
@@ -173,21 +190,20 @@ pub fn remote_sync(config: Config, all: bool) -> std::io::Result<()> {
         controller.ingest(action);
     }
     controller.flush_all();
-    let _ = controller.wake_sender.send(true);
     let result = worker
         .join()
         .map_err(|_| std::io::Error::other("sync worker panicked"))?;
     if let Some(err) = controller.failure {
         return Err(err);
     }
-    result?;
     info!("remote sync stopped; unapplied actions remain in the journal");
-    Ok(())
+    result
 }
 
 fn suppress_initial_action(
     action: &FileAction,
     synchronized: &mut BTreeMap<PathBuf, PathState>,
+    job: &crate::Job,
 ) -> bool {
     let suppressible = matches!(
         action.act,
@@ -203,7 +219,7 @@ fn suppress_initial_action(
                 .and_then(|(path, metadata)| match expected {
                     PathState::Directory => Ok(metadata.is_dir()),
                     PathState::File(hash) if metadata.is_file() => {
-                        calculate_hash(&path).map(|actual| actual == *hash)
+                        calculate_hash(&path, job).map(|actual| actual == *hash)
                     }
                     PathState::File(_) => Ok(false),
                 })
@@ -226,7 +242,7 @@ fn suppress_initial_action(
 
 struct Controller {
     queue: Arc<Mutex<ActionQueue>>,
-    wake_sender: Sender<bool>,
+    wake_sender: SyncSender<bool>,
     failure: Option<std::io::Error>,
     reflect_delete: bool,
     reflect_temp: bool,
@@ -263,8 +279,8 @@ impl Controller {
         match soonest {
             Some(at) => at
                 .saturating_duration_since(now)
-                .max(Duration::from_millis(5)),
-            None => Duration::from_millis(250),
+                .clamp(Duration::from_millis(5), CANCEL_POLL),
+            None => CANCEL_POLL,
         }
     }
 
@@ -572,7 +588,7 @@ impl Controller {
             .and_then(|mut queue| queue.push(action, due_at));
         match result {
             Ok(()) => {
-                let _ = self.wake_sender.send(false);
+                let _ = self.wake_sender.try_send(false);
             }
             Err(err) => {
                 self.failure = Some(err);
@@ -582,16 +598,26 @@ impl Controller {
     }
 }
 
+fn connect(remote: &mut RemoteSync) -> std::io::Result<()> {
+    remote.job().check()?;
+    let result = remote.connect();
+    remote.job().check()?;
+    result.map_err(|err| {
+        std::io::Error::new(std::io::ErrorKind::ConnectionRefused, err.to_string())
+    })
+}
+
 fn apply_with_retry(remote: &mut RemoteSync, action: &FileAction) -> std::io::Result<()> {
+    remote.job().check()?;
     let result = apply_file_action(remote, action).or_else(|err| {
+        remote.job().check()?;
         warn!(
             "[SEND] apply failed {:?}: {err}; reconnecting once",
             action.path
         );
-        remote.connect().map_err(|conn_err| {
-            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, conn_err.to_string())
-        })?;
+        connect(remote)?;
         remote.validate_path_access()?;
+        remote.job().check()?;
         apply_file_action(remote, action)
     });
     if result.is_ok() {
@@ -608,7 +634,8 @@ fn apply_queue(
     let mut stopping = false;
     let mut retry_at = Instant::now();
     loop {
-        for stop in wake.try_iter() {
+        remote.job().check()?;
+        if let Ok(stop) = wake.try_recv() {
             stopping |= stop;
         }
         let action = queue
@@ -623,17 +650,23 @@ fn apply_queue(
                             .lock()
                             .map_err(|_| std::io::Error::other("sync journal mutex poisoned"))?
                             .acknowledge()?;
+                        remote.job().emit(crate::Event::Applied { path: &queued.action.path });
                         continue;
                     }
                     Err(err) => {
+                        remote.job().check()?;
                         error!("[SEND] retained {:?} for retry: {err}", queued.action.path);
+                        remote.job().emit(crate::Event::Deferred {
+                            path: &queued.action.path,
+                            error: &err,
+                        });
                         retry_at = Instant::now() + Duration::from_secs(5);
                     }
                 }
             }
         }
         if stopping {
-            return Ok(());
+            return remote.job().check();
         }
         let now = Instant::now();
         let wait = if retry_at > now {
@@ -641,7 +674,7 @@ fn apply_queue(
         } else {
             Duration::from_secs(5)
         };
-        match wake.recv_timeout(wait) {
+        match wake.recv_timeout(wait.min(CANCEL_POLL)) {
             Ok(stop) => stopping |= stop,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => stopping = true,
@@ -705,27 +738,33 @@ fn watch_loop(
     sender: Sender<FileAction>,
     path: PathBuf,
     config: Arc<crate::configure::SourceConfig>,
-    running: Arc<AtomicBool>,
-    mut ready: Option<Sender<std::io::Result<PathBuf>>>,
+    job: crate::Job,
+    full: bool,
+    ready: Sender<std::io::Result<()>>,
 ) {
     let mut known = HashSet::new();
     let mut recovering = false;
-    let full = ready.is_some();
-    while running.load(Ordering::SeqCst) {
+    let mut ready = Some(ready);
+    while !job.is_cancelled() {
         if let Err(err) = listener(
-            &sender, &path, &config, &running, &mut known, recovering, full, &mut ready,
+            &sender, &path, &config, &job, &mut known, recovering, full, &mut ready,
         ) {
-            if let Some(ready) = ready.take() {
-                let _ = ready.send(Err(std::io::Error::other(err.to_string())));
+            if job.is_cancelled() {
                 return;
+            }
+            if full {
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(Err(std::io::Error::other(err.to_string())));
+                    return;
+                }
             }
             error!("watcher on {} will restart: {err}", path.display());
             recovering = true;
             for _ in 0..4 {
-                if !running.load(Ordering::SeqCst) {
+                if job.is_cancelled() {
                     return;
                 }
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(CANCEL_POLL);
             }
         } else {
             return;
@@ -733,9 +772,10 @@ fn watch_loop(
     }
 }
 
-fn scan_paths(root: &Path) -> std::io::Result<HashSet<PathBuf>> {
+fn scan_paths(root: &Path, job: &crate::Job) -> std::io::Result<HashSet<PathBuf>> {
     let mut paths = HashSet::new();
     for entry in walkdir::WalkDir::new(root) {
+        job.check()?;
         let entry = entry.map_err(std::io::Error::other)?;
         if entry.path() != root && !is_internal_path(entry.path()) {
             paths.insert(entry.path().to_path_buf());
@@ -748,10 +788,12 @@ fn recovery_actions(
     known: &HashSet<PathBuf>,
     current: &HashSet<PathBuf>,
     config: &crate::configure::SourceConfig,
-) -> Vec<FileAction> {
+    job: &crate::Job,
+) -> std::io::Result<Vec<FileAction>> {
     let mut actions = Vec::new();
     if config.reflect_delete {
         for path in known.difference(current) {
+            job.check()?;
             if config.reflect_temporary_file || !is_temp_path(path) {
                 actions.push(FileAction {
                     act: ActionDetermine::Remove,
@@ -763,8 +805,9 @@ fn recovery_actions(
         }
     }
     let mut paths: Vec<_> = current.iter().collect();
-    paths.sort();
+    paths.sort_unstable();
     for path in paths {
+        job.check()?;
         if config.reflect_temporary_file || !is_temp_path(path) {
             actions.push(FileAction {
                 act: if path.is_dir() {
@@ -778,18 +821,18 @@ fn recovery_actions(
             });
         }
     }
-    actions
+    Ok(actions)
 }
 
 fn listener(
     sender: &Sender<FileAction>,
     path: &Path,
     config: &crate::configure::SourceConfig,
-    running: &AtomicBool,
+    job: &crate::Job,
     known: &mut HashSet<PathBuf>,
     recovering: bool,
     full: bool,
-    ready: &mut Option<Sender<std::io::Result<PathBuf>>>,
+    ready: &mut Option<Sender<std::io::Result<()>>>,
 ) -> notify::Result<()> {
     let root = if full {
         validate_local_path(path)?
@@ -813,13 +856,14 @@ fn listener(
     let mut watcher = notify::recommended_watcher(tx)?;
     watcher.watch(&watch_path, RecursiveMode::Recursive)?;
     let mut current = if root.exists() {
-        scan_paths(&root)?
+        scan_paths(&root, job)?
     } else {
         HashSet::new()
     };
     if full && root.exists() {
         current.insert(root.clone());
     }
+    job.check()?;
     if recovering && root.exists() {
         sender
             .send(FileAction {
@@ -835,7 +879,8 @@ fn listener(
             .map_err(|_| notify::Error::generic("sync controller stopped"))?;
     }
     if recovering {
-        for action in recovery_actions(known, &current, config) {
+        for action in recovery_actions(known, &current, config, job)? {
+            job.check()?;
             sender
                 .send(action)
                 .map_err(|_| notify::Error::generic("sync controller stopped"))?;
@@ -845,11 +890,11 @@ fn listener(
     info!("watching {}", watch_path.display());
     if let Some(ready) = ready.take() {
         ready
-            .send(Ok(root.clone()))
+            .send(Ok(()))
             .map_err(|_| notify::Error::generic("sync startup stopped"))?;
     }
-    while running.load(Ordering::SeqCst) {
-        let mut event = match rx.recv_timeout(Duration::from_millis(250)) {
+    while !job.is_cancelled() {
+        let mut event = match rx.recv_timeout(CANCEL_POLL) {
             Ok(event) => event?,
             Err(RecvTimeoutError::Timeout) => {
                 if !watch_path.exists() {
@@ -916,14 +961,14 @@ fn listener(
                     if let Some(dest) = &action.dest {
                         known.insert(dest.clone());
                         if dest.is_dir() {
-                            known.extend(scan_paths(dest)?);
+                            known.extend(scan_paths(dest, job)?);
                         }
                     }
                 }
                 ActionDetermine::CreateDir | ActionDetermine::RenameTo => {
                     known.insert(action.path.clone());
                     if action.path.is_dir() {
-                        known.extend(scan_paths(&action.path)?);
+                        known.extend(scan_paths(&action.path, job)?);
                     }
                 }
                 _ => {
@@ -1170,7 +1215,8 @@ mod tests {
         let temporary = PathBuf::from("/handrel-test/editor.tmp");
         let known = HashSet::from([gone.clone(), present.clone()]);
         let current = HashSet::from([present.clone(), temporary.clone()]);
-        let actions = super::recovery_actions(&known, &current, &source(true, false));
+        let job = crate::Job::default();
+        let actions = super::recovery_actions(&known, &current, &source(true, false), &job).unwrap();
         assert!(actions
             .iter()
             .any(|action| action.act == ActionDetermine::Remove && action.path == gone));
@@ -1178,7 +1224,7 @@ mod tests {
             .iter()
             .any(|action| action.act == ActionDetermine::CreateFile && action.path == present));
         assert!(!actions.iter().any(|action| action.path == temporary));
-        let actions = super::recovery_actions(&known, &current, &source(false, true));
+        let actions = super::recovery_actions(&known, &current, &source(false, true), &job).unwrap();
         assert!(!actions
             .iter()
             .any(|action| action.act == ActionDetermine::Remove));
@@ -1202,7 +1248,8 @@ mod tests {
         let directory = directory.canonicalize().expect("canonicalize fixture directory");
         let path = directory.join("file");
         std::fs::write(&path, b"original").unwrap();
-        let state = PathState::File(calculate_hash(&path).unwrap());
+        let job = crate::Job::default();
+        let state = PathState::File(calculate_hash(&path, &job).unwrap());
         let mut synchronized = BTreeMap::from([(path.clone(), state.clone())]);
         let mut action = FileAction {
             act: ActionDetermine::CreateFile,
@@ -1210,24 +1257,24 @@ mod tests {
             dest: None,
             tracker: None,
         };
-        assert!(suppress_initial_action(&action, &mut synchronized));
+        assert!(suppress_initial_action(&action, &mut synchronized, &job));
 
         std::fs::write(&path, b"concurrent edit").unwrap();
-        assert!(!suppress_initial_action(&action, &mut synchronized));
+        assert!(!suppress_initial_action(&action, &mut synchronized, &job));
         assert!(synchronized.is_empty());
 
         std::fs::write(&path, b"original").unwrap();
         synchronized.insert(path.clone(), state.clone());
         action.act = ActionDetermine::Remove;
-        assert!(!suppress_initial_action(&action, &mut synchronized));
+        assert!(!suppress_initial_action(&action, &mut synchronized, &job));
         action.act = ActionDetermine::CreateFile;
-        assert!(!suppress_initial_action(&action, &mut synchronized));
+        assert!(!suppress_initial_action(&action, &mut synchronized, &job));
 
         synchronized.insert(path.clone(), state);
         action.act = ActionDetermine::RenameFile;
         action.path = directory.join("previous-name");
         action.dest = Some(path.clone());
-        assert!(!suppress_initial_action(&action, &mut synchronized));
+        assert!(!suppress_initial_action(&action, &mut synchronized, &job));
         assert!(synchronized.is_empty());
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
@@ -1235,7 +1282,7 @@ mod tests {
         action.act = ActionDetermine::CreateDir;
         action.path = path;
         action.dest = None;
-        assert!(!suppress_initial_action(&action, &mut synchronized));
+        assert!(!suppress_initial_action(&action, &mut synchronized, &job));
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

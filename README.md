@@ -78,6 +78,27 @@ allow_source_shutdown = true
 allow_protected_paths = false
 ```
 
+### 기기별 프로필과 SSH 비밀번호
+
+`handrel --profile office config path`가 표시하는 폴더를 만들고, 그 경로에 `config.toml`을 저장합니다.
+`--profile`을 생략하면 기존 기본 파일을 그대로 사용합니다. `--config`와 `--profile`은 함께 쓸 수 없습니다.
+프로필 이름에는 문자·숫자·`-`·`_`를 사용할 수 있습니다. 각 프로필은 기본 인계 상태와 동기화 대기열을 별도로 보관합니다.
+작업 폴더의 상대 경로는 계속 실행 디렉토리 기준입니다.
+
+```sh
+handrel config profiles
+handrel --profile office handoff
+handrel --profile office sync --all
+```
+
+비밀번호를 설정 파일에 넣지 않으려면 `[target]`에서 `target_password`를 제거하고 `target_use_keyring = true`로 설정합니다.
+`handrel --profile office credential set`에서 화면에 표시되지 않는 비밀번호를 입력합니다.
+`credential delete`로 삭제할 수 있습니다. 같은 호스트·포트·사용자 조합의 프로필은 비밀번호를 공유합니다.
+저장소를 사용할 수 없거나 항목이 없어도 다른 인증 방법으로 전환하지 않습니다.
+Windows 자격 증명 관리자, macOS 키체인, Linux 커널 키링을 사용합니다. Linux에서는 로그아웃 후 만료되거나 재부팅 시 사라질 수 있습니다.
+
+### 전송 옵션
+
 - `pending_delete_time`: 빈 값은 즉시, `30s`·`5m`·`1h` 사용 가능. 단위 없는 숫자는 분
 - `applier_thread`: 로컬 백업 워커 수. 원격 전송은 단일 워커
 - `target_password` & `target_ssh_key` : 로그인 옵션 택1, 비밀번호가 있으면 키보다 우선하며, 실패해도 키 인증으로 전환하지 않습니다.
@@ -151,7 +172,8 @@ handrel sync --all
 `3 skip`으로 전체 동기화를 생략합니다. 한쪽에만 있는 파일은 삭제하지 않습니다.
 어느 쪽을 선택해도 이후 감시는 **로컬 → 원격 단방향**입니다.
 
-미완료 작업은 `.handrel-sync-queue.json`에 남고 재시작 시 재시도합니다.
+미완료 작업은 기본적으로 실행 디렉토리의 `.handrel-sync-queue.json`에 남고 재시작 시 재시도합니다.
+`--profile` 사용 시에는 해당 프로필의 설정 파일 옆에 보관합니다.
 재시도는 기록 당시가 아닌 현재 로컬 파일을 전송합니다.
 강제 종료 직전의 미기록 이벤트나 중단 중 변경은 자동 복구되지 않으므로 `--all`로 다시 비교하세요.
 

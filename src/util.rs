@@ -1,4 +1,5 @@
 use crate::configure::Config;
+use crate::{Event, Job};
 use log::info;
 use sha2::{Digest, Sha256};
 use ssh2::{OpenFlags, OpenType, Session, Sftp};
@@ -10,7 +11,8 @@ use std::{env, fs, io, thread};
 
 static UPLOAD_ID: AtomicU64 = AtomicU64::new(0);
 
-pub fn calculate_hash(path: &Path) -> io::Result<String> {
+pub(crate) fn calculate_hash(path: &Path, job: &Job) -> io::Result<String> {
+    job.check()?;
     let parent = crate::storage::open_directory(path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
     let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "hash path has no filename"))?;
     let mut options = cap_std::fs::OpenOptions::new();
@@ -18,7 +20,7 @@ pub fn calculate_hash(path: &Path) -> io::Result<String> {
     let file = crate::storage::open_file_nofollow(&parent, name, &options)?;
     let before = file.metadata()?;
     let mut reader = io::BufReader::with_capacity(64 * 1024, file);
-    let hash = hash_reader(&mut reader)?;
+    let hash = hash_reader(&mut reader, job)?;
     let after = reader.get_ref().metadata()?;
     if before.len() != after.len() || before.modified()? != after.modified()? {
         return Err(crate::handoff::failure(4, format!("file changed while hashing: {}", path.display())));
@@ -26,29 +28,37 @@ pub fn calculate_hash(path: &Path) -> io::Result<String> {
     Ok(hash)
 }
 
-pub(crate) fn hash_reader(reader: &mut impl io::Read) -> io::Result<String> {
+pub(crate) fn hash_reader(reader: &mut impl io::Read, job: &Job) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    copy_interruptibly(reader, &mut hasher)?;
+    copy_interruptibly(reader, &mut hasher, job, None)?;
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn copy_interruptibly(reader: &mut impl io::Read, writer: &mut impl io::Write) -> io::Result<()> {
+pub(crate) fn copy_interruptibly(
+    reader: &mut impl io::Read, writer: &mut impl io::Write, job: &Job, path: Option<&Path>,
+) -> io::Result<()> {
     let mut buffer = [0u8; 65536];
+    let mut transferred = 0;
     loop {
-        crate::handoff::interrupted()?;
+        job.check()?;
         let count = reader.read(&mut buffer)?;
-        if count == 0 { return Ok(()); }
+        if count == 0 { return job.check(); }
         writer.write_all(&buffer[..count])?;
+        if let Some(path) = path {
+            transferred += count as u64;
+            job.emit(Event::Bytes { path, transferred });
+        }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum PathState {
+pub enum PathState {
     Directory,
     File(String),
 }
 
 pub struct RemoteSync {
+    job: Job,
     session: Option<Session>,
     config: Config,
     #[cfg(test)]
@@ -56,8 +66,11 @@ pub struct RemoteSync {
 }
 
 impl RemoteSync {
-    pub fn new(config: Config) -> Self {
+    pub fn job(&self) -> &Job { &self.job }
+
+    pub fn new(config: Config, job: Job) -> Self {
         Self {
+            job,
             session: None,
             config,
             #[cfg(test)]
@@ -71,7 +84,7 @@ impl RemoteSync {
         address: std::net::SocketAddr,
         known_hosts: PathBuf,
     ) -> Self {
-        let mut remote = Self::new(config);
+        let mut remote = Self::new(config, Job::default());
         remote.test_connection = Some((address, known_hosts));
         remote
     }
@@ -82,6 +95,7 @@ impl RemoteSync {
     }
 
     fn ensure_connected(&self) -> io::Result<()> {
+        self.job.check()?;
         if self.is_connected() {
             Ok(())
         } else {
@@ -93,6 +107,8 @@ impl RemoteSync {
     }
 
     pub fn connect(&mut self) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.job.emit(Event::Connecting);
+        self.job.check()?;
         let target_config = &self.config.target;
         let ip = required_str(&target_config.target_ip, "Target IP")?;
         let user = required_str(&target_config.target_user, "Target user")?;
@@ -191,7 +207,7 @@ impl RemoteSync {
         let sftp = self.sftp()?;
         if expected_hash.is_some() {
             validate_remote_parents(&sftp, &remote)?;
-            if remote_state(&sftp, &remote)?.as_ref() != expected_target {
+            if remote_state(&sftp, &remote, &self.job)?.as_ref() != expected_target {
                 return Err(crate::handoff::failure(3, "remote destination changed since initial comparison"));
             }
         }
@@ -223,22 +239,22 @@ impl RemoteSync {
             )
             .map_err(ssh_io)?;
         let result = (|| {
-            copy_interruptibly(&mut src, &mut dst)?;
+            copy_interruptibly(&mut src, &mut dst, &self.job, Some(local))?;
             dst.fsync().map_err(ssh_io)?;
             dst.close().map_err(ssh_io)?;
             if let Some(expected) = expected_hash {
-                if hash_remote_file(&sftp, &temporary)? != expected {
+                if hash_remote_file(&sftp, &temporary, &self.job)? != expected {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "uploaded temporary file failed SHA-256 verification",
                     ));
                 }
                 validate_remote_parents(&sftp, &remote)?;
-                if remote_state(&sftp, &remote)?.as_ref() != expected_target {
+                if remote_state(&sftp, &remote, &self.job)?.as_ref() != expected_target {
                     return Err(crate::handoff::failure(3, "remote destination changed during upload"));
                 }
             }
-            crate::handoff::interrupted()?;
+            self.job.check()?;
             let publish_new = || sftp.rename(
                 Path::new(&temporary), Path::new(&remote), Some(ssh2::RenameFlags::empty()),
             ).map_err(ssh_io);
@@ -268,7 +284,7 @@ impl RemoteSync {
         let remote = self.remote_path(local)?;
         let sftp = self.sftp()?;
         validate_remote_parents(&sftp, &remote)?;
-        remote_state(&sftp, &remote)
+        remote_state(&sftp, &remote, &self.job)
     }
 
     pub(crate) fn snapshot(&self, roots: &[PathBuf]) -> io::Result<BTreeMap<PathBuf, PathState>> {
@@ -285,6 +301,7 @@ impl RemoteSync {
             .map(|path| normalize_abs(path))
             .collect::<io::Result<Vec<_>>>()?;
         while let Some(local) = pending.pop() {
+            self.job.check()?;
             if excluded(&local)? { continue; }
             if entries.contains_key(&local)
                 || local.ancestors().any(|path| {
@@ -297,7 +314,7 @@ impl RemoteSync {
             }
             let remote = self.remote_path(&local)?;
             validate_remote_parents(&sftp, &remote)?;
-            let Some(state) = remote_state(&sftp, &remote)? else {
+            let Some(state) = remote_state(&sftp, &remote, &self.job)? else {
                 continue;
             };
             if state == PathState::Directory {
@@ -338,7 +355,7 @@ impl RemoteSync {
         let remote = self.remote_path(&local)?;
         let sftp = self.sftp()?;
         validate_remote_parents(&sftp, &remote)?;
-        if local_state(&local)?.as_ref() != expected_local {
+        if local_state(&local, &self.job)?.as_ref() != expected_local {
             return Err(crate::handoff::failure(3, "local destination changed since initial comparison"));
         }
         if expected_local == Some(&PathState::Directory) {
@@ -378,23 +395,23 @@ impl RemoteSync {
         let result = (|| {
             let mut destination = destination;
             let mut source = sftp.open(Path::new(&remote)).map_err(ssh_io)?;
-            copy_interruptibly(&mut source, &mut destination)?;
+            copy_interruptibly(&mut source, &mut destination, &self.job, Some(&local))?;
             if let Ok(metadata) = fs::metadata(&local) {
                 destination.set_permissions(metadata.permissions())?;
             }
             destination.sync_all()?;
             drop(destination);
-            if calculate_hash(&temporary)? != expected_hash {
+            if calculate_hash(&temporary, &self.job)? != expected_hash {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "downloaded temporary file failed SHA-256 verification",
                 ));
             }
             validate_local_path(&local)?;
-            if local_state(&local)?.as_ref() != expected_local {
+            if local_state(&local, &self.job)?.as_ref() != expected_local {
                 return Err(crate::handoff::failure(3, "local destination changed during download"));
             }
-            crate::handoff::interrupted()?;
+            self.job.check()?;
             if expected_local.is_none() {
                 let directory = crate::storage::open_directory(parent)?;
                 crate::storage::publish_new_entry(&directory, temporary.file_name().unwrap(), &directory, local.file_name().unwrap()).map_err(io::Error::from)
@@ -419,7 +436,7 @@ impl RemoteSync {
         self.ensure_connected()?;
         let remote = self.remote_path(local)?;
         let sftp = self.sftp()?;
-        remove_remote_path(&sftp, &remote)
+        remove_remote_path(&sftp, &remote, &self.job)
     }
 
     pub fn rename_remote(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -434,7 +451,7 @@ impl RemoteSync {
             Ok(()) => Ok(()),
             Err(_) if to.is_file() => {
                 self.upload_file(to)?;
-                remove_remote_path(&sftp, &src)?;
+                remove_remote_path(&sftp, &src, &self.job)?;
                 Ok(())
             }
             Err(_) if matches!(sftp.lstat(Path::new(&src)), Err(err) if err.code() == ssh2::ErrorCode::SFTP(2)) => {
@@ -468,7 +485,7 @@ impl RemoteSync {
         let path = self.remote_path(local)?;
         let sftp = self.sftp()?;
         validate_remote_parents(&sftp, &path)?;
-        if remote_state(&sftp, &path)?.as_ref() != Some(expected) {
+        if remote_state(&sftp, &path, &self.job)?.as_ref() != Some(expected) {
             return Err(crate::handoff::failure(3, format!("remote deletion destination changed: {path}")));
         }
         // Never recursively remove a directory: excluded or untracked children must survive.
@@ -502,6 +519,7 @@ impl RemoteSync {
     }
 
     fn sftp(&self) -> io::Result<Sftp> {
+        self.job.check()?;
         self.session
             .as_ref()
             .ok_or_else(|| {
@@ -547,21 +565,21 @@ pub(crate) fn validate_local_path(path: &Path) -> io::Result<PathBuf> {
     Ok(absolute)
 }
 
-fn local_state(path: &Path) -> io::Result<Option<PathState>> {
+fn local_state(path: &Path, job: &Job) -> io::Result<Option<PathState>> {
     validate_local_path(path)?;
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(Some(PathState::Directory)),
-        Ok(_) => calculate_hash(path).map(|hash| Some(PathState::File(hash))),
+        Ok(_) => calculate_hash(path, job).map(|hash| Some(PathState::File(hash))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
 }
 
-fn hash_remote_file(sftp: &Sftp, path: &str) -> io::Result<String> {
+fn hash_remote_file(sftp: &Sftp, path: &str, job: &Job) -> io::Result<String> {
     let mut file = sftp.open(Path::new(path)).map_err(ssh_io)?;
     let before = file.stat().map_err(ssh_io)?;
     let mut hash = Sha256::new();
-    copy_interruptibly(&mut file, &mut hash)?;
+    copy_interruptibly(&mut file, &mut hash, job, None)?;
     let after = file.stat().map_err(ssh_io)?;
     if (before.size, before.mtime) != (after.size, after.mtime) {
         return Err(crate::handoff::failure(4, format!("remote file changed while hashing: {path}")));
@@ -569,11 +587,12 @@ fn hash_remote_file(sftp: &Sftp, path: &str) -> io::Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn remote_state(sftp: &Sftp, path: &str) -> io::Result<Option<PathState>> {
+fn remote_state(sftp: &Sftp, path: &str, job: &Job) -> io::Result<Option<PathState>> {
+    job.check()?;
     match sftp.lstat(Path::new(path)) {
         Ok(metadata) if metadata.is_dir() => Ok(Some(PathState::Directory)),
         Ok(metadata) if metadata.is_file() => {
-            hash_remote_file(sftp, path).map(|hash| Some(PathState::File(hash)))
+            hash_remote_file(sftp, path, job).map(|hash| Some(PathState::File(hash)))
         }
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -733,13 +752,14 @@ fn sftp_mkdir_all(sftp: &Sftp, path: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn remove_remote_path(sftp: &Sftp, remote: &str) -> io::Result<()> {
+fn remove_remote_path(sftp: &Sftp, remote: &str, job: &Job) -> io::Result<()> {
+    job.check()?;
     let path = Path::new(remote);
     match sftp.lstat(path) {
         Ok(stat) if stat.is_dir() => {
             let entries = sftp.readdir(path).map_err(ssh_io)?;
             for (child, _) in entries {
-                remove_remote_path(sftp, unix_path(&child)?)?;
+                remove_remote_path(sftp, unix_path(&child)?, job)?;
             }
             sftp.rmdir(path).map_err(ssh_io)
         }

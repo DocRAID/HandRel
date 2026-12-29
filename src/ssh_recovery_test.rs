@@ -218,6 +218,7 @@ fn run_recovery(root: &Path) {
     let denied = OpenSsh::sftp(&denied_root, true);
     verify_posix_rename(&denied_root, &denied, &user, false);
     let config = Config {
+        sync_directory: None,
         source: SourceConfig {
             working_dir: Some(source.to_str().unwrap().into()),
             reflect_temporary_file: false,
@@ -229,6 +230,7 @@ fn run_recovery(root: &Path) {
             target_ip: Some("127.0.0.1".into()),
             target_user: Some(user),
             target_password: None,
+            target_use_keyring: false,
             target_ssh_key: Some(root.join("client_key").to_str().unwrap().into()),
             target_working_dir: Some(process::sftp_path(&destination)),
             target_port: Some(server.address.port()),
@@ -239,9 +241,9 @@ fn run_recovery(root: &Path) {
         handoff: Default::default(),
     };
     {
-        let mut remote = RemoteSync::new(config.clone());
+        let mut remote = RemoteSync::new(config.clone(), crate::Job::default());
         remote.connect().unwrap();
-        let hash = crate::util::calculate_hash(&local).unwrap();
+        let hash = crate::util::calculate_hash(&local, remote.job()).unwrap();
         assert!(remote.upload_file_verified(&local, &hash, None).is_err());
         assert_eq!(fs::read(destination.join("payload")).unwrap(), old);
         assert!(remote.download_file(&local, &hash, None).is_err());
@@ -257,7 +259,7 @@ fn run_recovery(root: &Path) {
     restricted.target.target_port = Some(denied.address.port());
     restricted.target.target_known_hosts = Some(denied_root.join("known_hosts"));
     restricted.target.target_ssh_key = Some(denied_root.join("client_key").to_str().unwrap().into());
-    let mut remote = RemoteSync::new(restricted);
+    let mut remote = RemoteSync::new(restricted, crate::Job::default());
     remote.connect().unwrap();
     let new_file = source.join("new-file");
     fs::write(&new_file, b"new").unwrap();

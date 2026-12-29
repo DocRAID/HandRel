@@ -13,6 +13,7 @@ target_ip = "192.168.~.~"
 target_user = "backup"
 target_working_dir = "./files"  # 원격 SFTP 서버가 해석하는 경로
 # 로그인 방법을 선택하세요. 비어 있지 않은 비밀번호가 우선이며 실패해도 키로 전환하지 않습니다.
+# target_use_keyring = true      # target_password 대신 사용. handrel credential set 으로 등록
 # target_password = "password"
 target_ssh_key = "~/.ssh/id_ed25519"
 

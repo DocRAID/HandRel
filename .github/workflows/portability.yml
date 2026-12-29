@@ -35,9 +35,8 @@ jobs:
       - name: Scoped native unit and CLI checks
         shell: bash
         run: |
-          for module in platform storage configure handoff local_recovery full_sync remote_sync sync_queue util ssh; do
-            cargo test --locked --bin handrel "$module::tests" || exit 1
-          done
+          cargo check --locked --lib --no-default-features
+          cargo test --locked --lib --bin handrel
           cargo test --locked --test config_errors
           cargo test --locked --test handoff_cli
       - name: Prepare Linux private SSH fixture
@@ -54,7 +53,7 @@ jobs:
           HANDREL_TEST_SSHD: /usr/sbin/sshd
         run: |
           cargo test --locked --test handoff_ssh -- --ignored --nocapture
-          cargo test --locked --bin handrel remote_sync::ssh_recovery_test::interrupted_upload_replays_durable_queue -- --ignored --exact --nocapture
+          cargo test --locked --lib remote_sync::ssh_recovery_test::interrupted_upload_replays_durable_queue -- --ignored --exact --nocapture
   msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -79,15 +78,15 @@ jobs:
       - name: Native ordinary-user unit and CLI checks
         shell: pwsh
         run: |
-          foreach ($module in 'platform','storage','configure','handoff','local_recovery','full_sync','remote_sync','sync_queue','util','ssh') {
-            cargo test --locked --bin handrel "${module}::tests"
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
+          cargo check --locked --lib --no-default-features
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --lib --bin handrel
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --test config_errors
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --test handoff_cli
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --test handoff_ssh -- --ignored --nocapture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked --bin handrel remote_sync::ssh_recovery_test::interrupted_upload_replays_durable_queue -- --ignored --exact --nocapture
+          cargo test --locked --lib remote_sync::ssh_recovery_test::interrupted_upload_replays_durable_queue -- --ignored --exact --nocapture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

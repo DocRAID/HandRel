@@ -13,6 +13,8 @@ pub struct Config {
     pub backup: Option<BackupConfig>,
     #[serde(default)]
     pub handoff: HandoffConfig,
+    #[serde(skip)]
+    pub(crate) sync_directory: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize, Clone)]
@@ -33,25 +35,45 @@ pub struct SourceConfig {
     pub pending_delete_time: Option<String>,
     pub path_list: Option<Vec<String>>, //(optional) Path to detect under the working directory. Default: <working_dir>/
 }
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct TargetConfig {
     //External to apply change points
     pub target_ip: Option<String>,          // target connection ip
     pub target_user: Option<String>,        // target connection user
     pub target_password: Option<String>,    //target connection password
+    #[serde(default)]
+    pub target_use_keyring: bool,
     pub target_ssh_key: Option<String>,     // SSH private key file path
     pub target_working_dir: Option<String>, // Working directory
     pub target_port: Option<u16>,
     pub target_known_hosts: Option<PathBuf>,
 }
 
+impl std::fmt::Debug for TargetConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TargetConfig")
+            .field("target_ip", &self.target_ip)
+            .field("target_user", &self.target_user)
+            .field("target_use_keyring", &self.target_use_keyring)
+            .field("target_ssh_key", &self.target_ssh_key)
+            .field("target_working_dir", &self.target_working_dir)
+            .field("target_port", &self.target_port)
+            .field("target_known_hosts", &self.target_known_hosts)
+            .finish_non_exhaustive()
+    }
+}
+
 pub enum SshAuthentication<'a> {
     Password(&'a str),
+    Keyring,
     PrivateKey(Cow<'a, Path>),
 }
 
 impl TargetConfig {
-    pub fn authentication(&self) -> io::Result<SshAuthentication<'_>> {
+    pub(crate) fn authentication(&self) -> io::Result<SshAuthentication<'_>> {
+        if self.keyring_enabled()? {
+            return Ok(SshAuthentication::Keyring);
+        }
         if let Some(password) = self
             .target_password
             .as_deref()
@@ -75,8 +97,15 @@ impl TargetConfig {
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "SSH 인증 정보가 없습니다: [target].target_password 또는 [target].target_ssh_key를 지정하세요.",
+            "SSH 인증 정보가 없습니다: [target].target_password, target_use_keyring=true 또는 target_ssh_key를 지정하세요.",
         ))
+    }
+
+    pub(crate) fn keyring_enabled(&self) -> io::Result<bool> {
+        if self.target_use_keyring && self.target_password.as_deref().is_some_and(|s| !s.is_empty()) {
+            return Err(config_error("remove target_password when target_use_keyring=true"));
+        }
+        Ok(self.target_use_keyring)
     }
 }
 #[derive(Debug, Deserialize, Clone)]
@@ -84,19 +113,36 @@ pub struct SystemConfig {
     pub applier_thread: Option<usize>,
 }
 
-pub(crate) fn get_config(path: &Path) -> io::Result<Config> {
-    let config_contents = fs::read_to_string(path).map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!("Cannot read configuration {}: {err}", path.display()),
-        )
-    })?;
-    toml::from_str(&config_contents).map_err(|err| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Cannot parse configuration {}: {err}", path.display()),
-        )
+fn read_config(path: &Path) -> io::Result<String> {
+    fs::read_to_string(path).map_err(|err| {
+        io::Error::new(err.kind(), format!("Cannot read configuration {}: {err}", path.display()))
     })
+}
+
+fn parse_error(path: &Path, contents: &str, err: toml::de::Error) -> io::Error {
+    // TOML diagnostics can echo an entire source line or an invalid password value.
+    let reason = if err.message().starts_with("missing field `") {
+        err.message()
+    } else {
+        "invalid TOML or configuration value"
+    };
+    let location = err.span().map_or_else(String::new, |span| {
+        let line = contents.bytes().take(span.start).filter(|&b| b == b'\n').count() + 1;
+        format!(" at line {line}")
+    });
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Cannot parse configuration {}{location}: {reason}", path.display()),
+    )
+}
+
+pub fn get_config(path: &Path) -> io::Result<Config> {
+    let contents = read_config(path)?;
+    let config: Config = toml::from_str(&contents).map_err(|err| parse_error(path, &contents, err))?;
+    config.target.keyring_enabled().map_err(|err| {
+        config_error(format!("Invalid configuration {}: {err}", path.display()))
+    })?;
+    Ok(config)
 }
 
 impl SourceConfig {
@@ -181,13 +227,9 @@ fn config_error(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-pub(crate) fn get_transfer_config(path: &Path) -> io::Result<Config> {
-    let contents = fs::read_to_string(path).map_err(|err| {
-        io::Error::new(err.kind(), format!("Cannot read configuration {}: {err}", path.display()))
-    })?;
-    let value: toml::Value = toml::from_str(&contents).map_err(|err| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("Cannot parse configuration {}: {err}", path.display()))
-    })?;
+pub fn get_transfer_config(path: &Path) -> io::Result<Config> {
+    let contents = read_config(path)?;
+    let value: toml::Value = toml::from_str(&contents).map_err(|err| parse_error(path, &contents, err))?;
     for obsolete in ["device", "agent", "peers", "profiles"] {
         if value.get(obsolete).is_some() {
             return Err(config_error(format!(
@@ -196,9 +238,7 @@ pub(crate) fn get_transfer_config(path: &Path) -> io::Result<Config> {
             )));
         }
     }
-    let mut config: Config = value.try_into().map_err(|err| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("Cannot parse configuration {}: {err}", path.display()))
-    })?;
+    let mut config: Config = value.try_into().map_err(|err| parse_error(path, &contents, err))?;
     let absolute = std::path::absolute(path)?;
     let parent = absolute.parent().ok_or_else(|| config_error("configuration path has no parent"))?;
     config.resolve_transfer(parent).map_err(|err| {
@@ -540,6 +580,18 @@ mod tests {
     }
 
     #[test]
+    fn keyring_is_exclusive_and_does_not_require_a_local_key() {
+        for settings in ["", "target_password = ''", "target_ssh_key = '/unused/key'"] {
+            let target: super::TargetConfig =
+                toml::from_str(&format!("target_use_keyring = true\n{settings}")).unwrap();
+            assert!(matches!(target.authentication(), Ok(super::SshAuthentication::Keyring)));
+        }
+        let target: super::TargetConfig =
+            toml::from_str("target_use_keyring = true\ntarget_password = 'secret'").unwrap();
+        assert!(matches!(target.authentication(), Err(err) if err.kind() == std::io::ErrorKind::InvalidInput));
+    }
+
+    #[test]
     fn blank_or_missing_password_selects_private_key() {
         for password in ["", "target_password = ''", "target_password = '   '"] {
             let target: super::TargetConfig =
@@ -548,7 +600,7 @@ mod tests {
                 super::SshAuthentication::PrivateKey(path) => {
                     assert_eq!(path.as_ref(), std::path::Path::new("./test-key"))
                 }
-                super::SshAuthentication::Password(_) => {
+                super::SshAuthentication::Password(_) | super::SshAuthentication::Keyring => {
                     panic!("expected private-key authentication")
                 }
             }
@@ -598,7 +650,7 @@ mod tests {
                 super::SshAuthentication::PrivateKey(path) => {
                     assert_eq!(path.as_ref(), std::path::Path::new(key));
                 }
-                super::SshAuthentication::Password(_) => {
+                super::SshAuthentication::Password(_) | super::SshAuthentication::Keyring => {
                     panic!("expected private-key authentication");
                 }
             }
@@ -750,6 +802,26 @@ mod tests {
         config.source.working_dir = Some(home.to_str().unwrap().into());
         config.source.path_list = None;
         assert!(config.resolve_transfer(&fixture.root).is_err());
+    }
+
+    #[test]
+    fn loaders_reject_conflicting_passwords_without_disclosing_them() {
+        let fixture = HandoffFixture::new();
+        let path = fixture.root.join("handoff.toml");
+        let text = fixture.text().replace("[target]", "[target]\ntarget_password = 'private-value'");
+        let config = fixture.load(&text).unwrap();
+        assert!(!format!("{config:?}").contains("private-value"));
+        for invalid in [
+            text.replace("[target]", "[target]\ntarget_use_keyring = true"),
+            text.replace("'private-value'", "'private-value"),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            for result in [super::get_config(&path), super::get_transfer_config(&path)] {
+                let error = result.unwrap_err();
+                assert!(!format!("{error:?}").contains("private-value"));
+                assert!(error.to_string().contains(path.to_str().unwrap()));
+            }
+        }
     }
 
     #[test]

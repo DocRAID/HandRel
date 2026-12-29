@@ -1,17 +1,17 @@
-use crate::util::calculate_hash;
+#[cfg(not(windows))]
+use crate::platform::sync_directory;
+use crate::util::{calculate_hash, copy_interruptibly};
+use crate::{Event, Job};
 use chrono::Local;
 use log::{info, trace, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-#[cfg(not(windows))]
-use crate::platform::sync_directory;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::Instant;
 use std::{fs, io};
 
-const BACKUP_JOB_BATCH: usize = 32;
 const MANIFEST_NAME: &str = ".handrel-manifest.json";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -33,47 +33,49 @@ pub fn perform_backup(
     source: PathBuf,
     targets: Vec<PathBuf>,
     thread_limit: Option<usize>,
+    job: &Job,
 ) -> io::Result<()> {
     let timer = Instant::now();
+    job.check()?;
+    job.emit(Event::Scanning);
+    job.check()?;
     if targets.is_empty() {
         return Err(invalid("at least one backup target is required"));
     }
     let source = checked_root(&source)?;
-    let targets = targets
-        .iter()
-        .map(|target| checked_root(target))
-        .collect::<io::Result<Vec<_>>>()?;
+    let mut targets = targets;
+    for target in &mut targets {
+        job.check()?;
+        *target = checked_root(target)?;
+    }
     for (index, target) in targets.iter().enumerate() {
         reject_overlap(&source, target)?;
         for previous in &targets[..index] {
+            job.check()?;
             reject_overlap(previous, target)?;
         }
     }
 
-    let (jobs, directories) = collect_file_jobs(&source)?;
+    let (jobs, directories) = collect_file_jobs(&source, job)?;
     let mut manifest = Manifest {
         files: jobs,
         directories,
         generation: None,
     };
-    validate_manifest(&manifest, false)?;
+    validate_manifest(&manifest, false, job)?;
     for target in &targets {
+        job.check()?;
         check_destination(target, true)?;
         check_destination(&target.join(MANIFEST_NAME), false)?;
     }
-    let mut staged = StagedBackups::create(&targets)?;
-    prepare_target_dirs(&manifest, &staged.paths)?;
+    let mut staged = StagedBackups::create(&targets, job)?;
+    prepare_target_dirs(&manifest, &staged.paths, job)?;
 
-    let pool_size = resolve_pool_size(thread_limit, manifest.files.len()).min(manifest.files.len());
-    info!(
-        "backup thread pool size: {} (files: {})",
-        pool_size,
-        manifest.files.len()
-    );
-    let (tx, rx) = mpsc::channel();
-    let jobs = Mutex::new((0..manifest.files.len()).collect());
+    let total = manifest.files.len();
+    let pool_size = resolve_pool_size(thread_limit, total).min(total);
+    info!("backup thread pool size: {pool_size} (files: {total})");
+    let jobs = Mutex::new(manifest.files.iter_mut());
     let targets_ref = staged.paths.as_slice();
-    let manifest_ref = &manifest;
     let source_root = if source.is_file() {
         source
             .parent()
@@ -82,56 +84,76 @@ pub fn perform_backup(
         source.as_path()
     };
     std::thread::scope(|scope| {
+        // Workers own distinct manifest entries; report completions in order as they arrive.
+        let (tx, rx) = mpsc::sync_channel(pool_size);
         for _ in 0..pool_size {
+            job.check()?;
             let tx = tx.clone();
             let jobs = &jobs;
-            scope.spawn(move || loop {
-                let batch = take_jobs(jobs, BACKUP_JOB_BATCH);
-                if batch.is_empty() {
-                    break;
-                }
-                for index in batch {
-                    let result =
-                        backup_prepared_file(&manifest_ref.files[index], source_root, targets_ref)
-                            .map(|hash| (index, hash));
+            scope.spawn(move || {
+                while !job.is_cancelled() {
+                    let Some(file) = jobs.lock().unwrap().next() else {
+                        break;
+                    };
+                    let result = match backup_prepared_file(file, source_root, targets_ref, job) {
+                        Ok(hash) => {
+                            file.hash = hash;
+                            Ok(file.path.as_path())
+                        }
+                        Err(err) => Err(err),
+                    };
                     if tx.send(result).is_err() {
-                        return;
+                        break;
                     }
                 }
             });
         }
-    });
-    drop(tx);
+        drop(tx);
 
-    let mut first_err = None;
-    for result in rx {
-        match result {
-            Ok((index, hash)) => manifest.files[index].hash = hash,
-            Err(err) => {
-                warn!("Cannot backup: {err}");
-                if first_err.is_none() {
-                    first_err = Some(err);
+        let mut first_err = None;
+        let mut completed = 0;
+        for result in rx {
+            job.check()?;
+            match result {
+                Ok(path) => {
+                    completed += 1;
+                    job.emit(Event::Progress { path, completed, total });
+                }
+                Err(err) => {
+                    warn!("Cannot backup: {err}");
+                    first_err.get_or_insert(err);
                 }
             }
         }
-    }
-    if let Some(err) = first_err {
-        return Err(err);
-    }
-    manifest.files.sort_by(|a, b| a.path.cmp(&b.path));
-    manifest.directories.sort();
-    let bytes = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
-    for (target, generation) in targets.iter().zip(&staged.paths) {
+        job.check()?;
+        first_err.map_or(Ok(()), Err)
+    })?;
+
+    manifest.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    job.check()?;
+    manifest.directories.sort_unstable();
+    job.check()?;
+    let mut bytes = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
+    for generation in &staged.paths {
+        job.check()?;
         write_manifest(generation, &bytes)?;
         #[cfg(not(windows))]
         {
             for directory in manifest.directories.iter().rev() {
+                job.check()?;
                 sync_directory(&generation.join(directory))?;
             }
             sync_directory(generation)?;
-            sync_directory(target)?;
         }
     }
+    #[cfg(not(windows))]
+    for target in &targets {
+        job.check()?;
+        sync_directory(target)?;
+    }
+    // A published root may reference a generation even if its durability sync fails.
+    // From here on retain the generations and finish publishing all roots without cancellation.
+    job.check()?;
     staged.complete = true;
     for (target, generation) in targets.iter().zip(&staged.paths) {
         manifest.generation = Some(
@@ -140,7 +162,9 @@ pub fn perform_backup(
                 .ok_or_else(|| invalid("backup generation has no basename"))?
                 .into(),
         );
-        write_manifest(target, &serde_json::to_vec(&manifest).map_err(io::Error::other)?)?;
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &manifest).map_err(io::Error::other)?;
+        write_manifest(target, &bytes)?;
         info!("백업 세대: {}", generation.display());
     }
     info!(
@@ -161,7 +185,8 @@ fn resolve_pool_size(thread_limit: Option<usize>, work_count: usize) -> usize {
     configured.min(work_count.max(1)).max(1)
 }
 
-fn collect_file_jobs(root: &Path) -> io::Result<(Vec<ManifestFile>, Vec<PathBuf>)> {
+fn collect_file_jobs(root: &Path, job: &Job) -> io::Result<(Vec<ManifestFile>, Vec<PathBuf>)> {
+    job.check()?;
     if fs::metadata(root)?.is_file() {
         let rel_path = PathBuf::from(
             root.file_name()
@@ -179,7 +204,9 @@ fn collect_file_jobs(root: &Path) -> io::Result<(Vec<ManifestFile>, Vec<PathBuf>
     let mut dirs = vec![PathBuf::new()];
     let mut index = 0;
     while index < dirs.len() {
+        job.check()?;
         for entry in fs::read_dir(root.join(&dirs[index]))? {
+            job.check()?;
             let entry = entry?;
             let path = entry.path();
             let rel_path = path
@@ -207,13 +234,16 @@ fn collect_file_jobs(root: &Path) -> io::Result<(Vec<ManifestFile>, Vec<PathBuf>
     Ok((jobs, dirs))
 }
 
-fn prepare_target_dirs(manifest: &Manifest, targets: &[PathBuf]) -> io::Result<()> {
+fn prepare_target_dirs(manifest: &Manifest, targets: &[PathBuf], job: &Job) -> io::Result<()> {
     for target in targets {
+        job.check()?;
         crate::platform::create_dir_all(target)?;
         for directory in &manifest.directories {
+            job.check()?;
             crate::platform::create_dir_all(&target.join(directory))?;
         }
         for file in &manifest.files {
+            job.check()?;
             if let Some(parent) = file.path.parent() {
                 crate::platform::create_dir_all(&target.join(parent))?;
             }
@@ -222,28 +252,18 @@ fn prepare_target_dirs(manifest: &Manifest, targets: &[PathBuf]) -> io::Result<(
     Ok(())
 }
 
-fn take_jobs(jobs: &Mutex<Vec<usize>>, n: usize) -> Vec<usize> {
-    let mut jobs = jobs.lock().unwrap();
-    let mut batch = Vec::with_capacity(n.min(jobs.len()));
-    for _ in 0..n {
-        match jobs.pop() {
-            Some(job) => batch.push(job),
-            None => break,
-        }
-    }
-    batch
-}
-
 fn backup_prepared_file(
     file: &ManifestFile,
     source_root: &Path,
     targets: &[PathBuf],
+    job: &Job,
 ) -> io::Result<String> {
+    job.check()?;
     let source = source_root.join(&file.path);
     checked_root(&source)?;
-    let hash = calculate_hash(&source)?;
+    let hash = calculate_hash(&source, job)?;
     for target in targets {
-        atomic_copy(&source, &target.join(&file.path), &hash)?;
+        atomic_copy(&source, &target.join(&file.path), &hash, &file.path, job)?;
     }
     trace!("{:?} => {}", file.path, hash);
     Ok(hash)
@@ -255,14 +275,16 @@ struct StagedBackups {
 }
 
 impl StagedBackups {
-    fn create(targets: &[PathBuf]) -> io::Result<Self> {
+    fn create(targets: &[PathBuf], job: &Job) -> io::Result<Self> {
         let mut staged = Self {
             paths: Vec::with_capacity(targets.len()),
             complete: false,
         };
         for target in targets {
+            job.check()?;
             crate::platform::create_dir_all(target)?;
             loop {
+                job.check()?;
                 let generation = target.join(format!(
                     ".handrel-generation-{}-{}",
                     std::process::id(),
@@ -369,7 +391,7 @@ fn reject_overlap(left: &Path, right: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_manifest(manifest: &Manifest, require_hashes: bool) -> io::Result<()> {
+fn validate_manifest(manifest: &Manifest, require_hashes: bool, job: &Job) -> io::Result<()> {
     if let Some(generation) = &manifest.generation {
         let mut components = generation.components();
         if !matches!(components.next(), Some(Component::Normal(_)))
@@ -386,6 +408,7 @@ fn validate_manifest(manifest: &Manifest, require_hashes: bool) -> io::Result<()
             .iter()
             .map(|file| (&file.path, Some(&file.hash))),
     ) {
+        job.check()?;
         if path.as_os_str().is_empty()
             || path.to_str().is_none()
             || path
@@ -409,6 +432,7 @@ fn validate_manifest(manifest: &Manifest, require_hashes: bool) -> io::Result<()
         }
     }
     for path in paths {
+        job.check()?;
         if path
             .ancestors()
             .skip(1)
@@ -435,12 +459,15 @@ fn check_destination(path: &Path, directory: bool) -> io::Result<()> {
     }
 }
 
-fn validate_destinations(root: &Path, manifest: &Manifest) -> io::Result<()> {
+fn validate_destinations(root: &Path, manifest: &Manifest, job: &Job) -> io::Result<()> {
+    job.check()?;
     check_destination(root, true)?;
     for directory in &manifest.directories {
+        job.check()?;
         check_destination(&root.join(directory), true)?;
     }
     for file in &manifest.files {
+        job.check()?;
         check_destination(&root.join(&file.path), false)?;
     }
     Ok(())
@@ -448,14 +475,16 @@ fn validate_destinations(root: &Path, manifest: &Manifest) -> io::Result<()> {
 
 struct TemporaryFile {
     path: PathBuf,
+    published: bool,
 }
 
 impl TemporaryFile {
-    fn create(destination: &Path) -> io::Result<(fs::File, Self)> {
+    fn create(destination: &Path, job: &Job) -> io::Result<(Self, fs::File)> {
         let parent = destination
             .parent()
             .ok_or_else(|| invalid("destination has no parent"))?;
         loop {
+            job.check()?;
             let path = parent.join(format!(
                 ".handrel-{}-{}.tmp",
                 std::process::id(),
@@ -469,43 +498,89 @@ impl TemporaryFile {
                 options.mode(0o600);
             }
             match options.open(&path) {
-                Ok(file) => return Ok((file, Self { path })),
+                Ok(file) => return Ok((Self { path, published: false }, file)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err),
             }
         }
     }
+
+    fn publish(mut self, destination: &Path) -> io::Result<()> {
+        let result = crate::storage::publish_file(&self.path, destination);
+        self.published = !matches!(result, Err(crate::storage::PublishError::NotPublished(_)));
+        result.map_err(Into::into)
+    }
 }
 
 impl Drop for TemporaryFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if self.published {
+            return;
+        }
+        let Err(err) = fs::remove_file(&self.path) else {
+            return;
+        };
+        if err.kind() == io::ErrorKind::NotFound {
+            return;
+        }
+        // Cancellation during verification can leave a copy with the source's read-only bit.
+        #[cfg(windows)]
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            if let Ok(metadata) = fs::symlink_metadata(&self.path) {
+                let mut permissions = metadata.permissions();
+                if metadata.is_file()
+                    && permissions.readonly()
+                    && crate::platform::validate_file_type(&metadata).is_ok()
+                {
+                    permissions.set_readonly(false);
+                    if fs::set_permissions(&self.path, permissions)
+                        .and_then(|()| fs::remove_file(&self.path))
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        warn!("Cannot remove temporary file {}: {err}", self.path.display());
     }
 }
 
-fn atomic_copy(source: &Path, destination: &Path, hash: &str) -> io::Result<()> {
+fn atomic_copy(
+    source: &Path,
+    destination: &Path,
+    hash: &str,
+    relative_path: &Path,
+    job: &Job,
+) -> io::Result<()> {
+    job.check()?;
     checked_root(source)?;
     check_destination(destination, false)?;
     let mut source_file = fs::File::open(source)?;
     if !source_file.metadata()?.is_file() {
         return Err(invalid(format!("not a regular file: {}", source.display())));
     }
-    let (mut file, temporary) = TemporaryFile::create(destination)?;
-    io::copy(&mut source_file, &mut file)?;
+    let (temporary, mut file) = TemporaryFile::create(destination, job)?;
+    copy_interruptibly(&mut source_file, &mut file, job, Some(relative_path))?;
+    job.check()?;
     file.set_permissions(source_file.metadata()?.permissions())?;
     file.sync_all()?;
     drop(file);
-    if calculate_hash(&temporary.path)? != hash {
+    if calculate_hash(&temporary.path, job)? != hash {
         return Err(invalid(format!(
             "SHA256 mismatch copying {}",
             source.display()
         )));
     }
     check_destination(destination, false)?;
-    crate::storage::publish_file(&temporary.path, destination).map_err(Into::into)
+    job.check()?;
+    temporary.publish(destination)
 }
 
-pub fn perform_restore(backup_path: PathBuf, restore_to: PathBuf) -> io::Result<()> {
+pub fn perform_restore(backup_path: PathBuf, restore_to: PathBuf, job: &Job) -> io::Result<()> {
+    job.check()?;
+    job.emit(Event::Scanning);
+    job.check()?;
     let backup_path = checked_root(&backup_path)?;
     let restore_to = checked_root(&restore_to)?;
     reject_overlap(&backup_path, &restore_to)?;
@@ -518,16 +593,19 @@ pub fn perform_restore(backup_path: PathBuf, restore_to: PathBuf) -> io::Result<
             err
         }
     })?;
+    job.check()?;
     let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    validate_manifest(&manifest, true)?;
+    drop(bytes);
+    validate_manifest(&manifest, true, job)?;
     let backup_path = if let Some(generation) = &manifest.generation {
         checked_root(&backup_path.join(generation))?
     } else {
         backup_path
     };
-    validate_destinations(&backup_path, &manifest)?;
-    validate_destinations(&restore_to, &manifest)?;
+    validate_destinations(&backup_path, &manifest, job)?;
+    validate_destinations(&restore_to, &manifest, job)?;
     for directory in &manifest.directories {
+        job.check()?;
         if !fs::metadata(backup_path.join(directory))?.is_dir() {
             return Err(invalid(format!(
                 "missing backup directory: {}",
@@ -536,20 +614,28 @@ pub fn perform_restore(backup_path: PathBuf, restore_to: PathBuf) -> io::Result<
         }
     }
     for file in &manifest.files {
-        if calculate_hash(&backup_path.join(&file.path))? != file.hash {
+        job.check()?;
+        if calculate_hash(&backup_path.join(&file.path), job)? != file.hash {
             return Err(invalid(format!(
                 "backup SHA256 mismatch: {}",
                 file.path.display()
             )));
         }
     }
-    prepare_target_dirs(&manifest, std::slice::from_ref(&restore_to))?;
-    for file in &manifest.files {
+    prepare_target_dirs(&manifest, std::slice::from_ref(&restore_to), job)?;
+    for (index, file) in manifest.files.iter().enumerate() {
         atomic_copy(
             &backup_path.join(&file.path),
             &restore_to.join(&file.path),
             &file.hash,
+            &file.path,
+            job,
         )?;
+        job.emit(Event::Progress {
+            path: &file.path,
+            completed: index + 1,
+            total: manifest.files.len(),
+        });
     }
     info!("복원 완료: {}", Local::now());
     Ok(())
@@ -596,8 +682,9 @@ mod tests {
         let restored = fixture.path("restored");
         fs::create_dir_all(source.join("nested/empty")).unwrap();
         fs::write(source.join("nested/file"), b"contents").unwrap();
-        perform_backup(source.clone(), vec![backup.clone()], Some(2)).unwrap();
-        perform_restore(backup, restored.clone()).unwrap();
+        let job = Job::default();
+        perform_backup(source.clone(), vec![backup.clone()], Some(2), &job).unwrap();
+        perform_restore(backup, restored.clone(), &job).unwrap();
         assert_eq!(fs::read(restored.join("nested/file")).unwrap(), b"contents");
         assert!(restored.join("nested/empty").is_dir());
         assert!(!restored.join(MANIFEST_NAME).exists());
@@ -606,8 +693,8 @@ mod tests {
         fs::create_dir(&empty_source).unwrap();
         let empty_backup = fixture.path("empty-backup");
         let empty_restored = fixture.path("empty-restored");
-        perform_backup(empty_source, vec![empty_backup.clone()], None).unwrap();
-        perform_restore(empty_backup, empty_restored.clone()).unwrap();
+        perform_backup(empty_source, vec![empty_backup.clone()], None, &job).unwrap();
+        perform_restore(empty_backup, empty_restored.clone(), &job).unwrap();
         assert!(empty_restored.is_dir());
         assert_eq!(fs::read_dir(empty_restored).unwrap().count(), 0);
     }
@@ -624,11 +711,12 @@ mod tests {
         fs::write(source.join("z"), b"new z").unwrap();
         fs::write(restored.join("a"), b"old a").unwrap();
         fs::write(restored.join("z"), b"old z").unwrap();
-        perform_backup(source, vec![backup.clone()], None).unwrap();
+        let job = Job::default();
+        perform_backup(source, vec![backup.clone()], None, &job).unwrap();
         let manifest: Manifest =
             serde_json::from_slice(&fs::read(backup.join(MANIFEST_NAME)).unwrap()).unwrap();
         fs::write(backup.join(manifest.generation.unwrap()).join("z"), b"tampered").unwrap();
-        assert!(perform_restore(backup, restored.clone()).is_err());
+        assert!(perform_restore(backup, restored.clone(), &job).is_err());
         assert_eq!(fs::read(restored.join("a")).unwrap(), b"old a");
         assert_eq!(fs::read(restored.join("z")).unwrap(), b"old z");
     }
@@ -653,7 +741,7 @@ mod tests {
                 serde_json::to_vec(&manifest).unwrap(),
             )
             .unwrap();
-            let err = perform_restore(backup.clone(), restored.clone()).unwrap_err();
+            let err = perform_restore(backup.clone(), restored.clone(), &Job::default()).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert!(!restored.exists());
         }
@@ -666,7 +754,8 @@ mod tests {
         let destination = fixture.path("destination");
         fs::write(&source, b"new contents").unwrap();
         fs::write(&destination, b"old contents").unwrap();
-        let err = atomic_copy(&source, &destination, &"0".repeat(64)).unwrap_err();
+        let err = atomic_copy(&source, &destination, &"0".repeat(64), Path::new("source"), &Job::default())
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read(&destination).unwrap(), b"old contents");
         assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
@@ -679,8 +768,9 @@ mod tests {
         let backup = fixture.path("backup");
         let restored = fixture.path("restored");
         fs::write(&source, b"one file").unwrap();
-        perform_backup(source, vec![backup.clone()], None).unwrap();
-        perform_restore(backup, restored.clone()).unwrap();
+        let job = Job::default();
+        perform_backup(source, vec![backup.clone()], None, &job).unwrap();
+        perform_restore(backup, restored.clone(), &job).unwrap();
         assert_eq!(fs::read(restored.join("file.txt")).unwrap(), b"one file");
     }
 
@@ -691,7 +781,8 @@ mod tests {
         let targets = vec![fixture.path("backup1"), fixture.path("backup2")];
         fs::create_dir(&source).unwrap();
         fs::write(source.join("file"), b"first").unwrap();
-        perform_backup(source.clone(), targets.clone(), Some(1)).unwrap();
+        let job = Job::default();
+        perform_backup(source.clone(), targets.clone(), Some(1), &job).unwrap();
         let previous: Vec<PathBuf> = targets
             .iter()
             .map(|target| {
@@ -701,15 +792,76 @@ mod tests {
             })
             .collect();
         fs::write(source.join("file"), b"second").unwrap();
-        perform_backup(source, targets.clone(), Some(1)).unwrap();
+        perform_backup(source, targets.clone(), Some(1), &job).unwrap();
         for (index, (target, old)) in targets.into_iter().zip(previous).enumerate() {
             let latest_restore = fixture.path(&format!("latest-{index}"));
             let previous_restore = fixture.path(&format!("previous-{index}"));
-            perform_restore(target, latest_restore.clone()).unwrap();
-            perform_restore(old, previous_restore.clone()).unwrap();
+            perform_restore(target, latest_restore.clone(), &job).unwrap();
+            perform_restore(old, previous_restore.clone(), &job).unwrap();
             assert_eq!(fs::read(latest_restore.join("file")).unwrap(), b"second");
             assert_eq!(fs::read(previous_restore.join("file")).unwrap(), b"first");
         }
+    }
+
+    #[test]
+    fn cancellation_during_copy_or_before_publication_preserves_previous_generation() {
+        let fixture = Fixture::new();
+        let source = fixture.path("file");
+        let backup = fixture.path("backup");
+        fs::write(&source, b"old").unwrap();
+        perform_backup(source.clone(), vec![backup.clone()], Some(1), &Job::default()).unwrap();
+        let previous_manifest = fs::read(backup.join(MANIFEST_NAME)).unwrap();
+        const SIZE: u64 = 1024 * 1024;
+        fs::File::create(&source).unwrap().set_len(SIZE).unwrap();
+
+        for during_copy in [true, false] {
+            let token = Job::default();
+            let job = token.clone().with_observer(move |event| match event {
+                Event::Bytes { path, transferred } if during_copy => {
+                    assert_eq!(path, Path::new("file"));
+                    assert!((1..SIZE).contains(&transferred));
+                    token.cancel();
+                }
+                Event::Progress { path, completed: 1, total: 1 } if !during_copy => {
+                    assert_eq!(path, Path::new("file"));
+                    token.cancel();
+                }
+                _ => {}
+            });
+            let error = perform_backup(source.clone(), vec![backup.clone()], Some(1), &job)
+                .unwrap_err();
+            assert!(job.is_cancelled());
+            assert_eq!(crate::handoff::error_code(&error), 130);
+            assert_eq!(fs::read(backup.join(MANIFEST_NAME)).unwrap(), previous_manifest);
+            assert_eq!(fs::read_dir(&backup).unwrap().count(), 2);
+        }
+        let restored = fixture.path("restored");
+        perform_restore(backup, restored.clone(), &Job::default()).unwrap();
+        assert_eq!(fs::read(restored.join("file")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn cancelling_restore_during_copy_leaves_original_file_and_no_temporary() {
+        let fixture = Fixture::new();
+        let source = fixture.path("file");
+        let backup = fixture.path("backup");
+        let restored = fixture.path("restored");
+        fs::write(&source, b"new").unwrap();
+        fs::create_dir(&restored).unwrap();
+        fs::write(restored.join("file"), b"original").unwrap();
+        perform_backup(source, vec![backup.clone()], None, &Job::default()).unwrap();
+
+        let token = Job::default();
+        let job = token.clone().with_observer(move |event| {
+            if matches!(event, Event::Bytes { .. }) {
+                token.cancel();
+            }
+        });
+        let error = perform_restore(backup, restored.clone(), &job).unwrap_err();
+        assert_eq!(crate::handoff::error_code(&error), 130);
+        assert!(job.is_cancelled());
+        assert_eq!(fs::read(restored.join("file")).unwrap(), b"original");
+        assert_eq!(fs::read_dir(restored).unwrap().count(), 1);
     }
 
     #[test]
@@ -719,30 +871,33 @@ mod tests {
         let backup = fixture.path("backup");
         fs::create_dir(&source).unwrap();
         fs::write(source.join("file"), b"old").unwrap();
-        perform_backup(source.clone(), vec![backup.clone()], Some(1)).unwrap();
+        let job = Job::default();
+        perform_backup(source.clone(), vec![backup.clone()], Some(1), &job).unwrap();
         let previous_manifest = fs::read(backup.join(MANIFEST_NAME)).unwrap();
         fs::write(source.join("file"), b"new").unwrap();
         let incomplete;
         {
-            let staged = StagedBackups::create(std::slice::from_ref(&backup)).unwrap();
+            let staged = StagedBackups::create(std::slice::from_ref(&backup), &job).unwrap();
             incomplete = staged.paths[0].clone();
             backup_prepared_file(
                 &ManifestFile { path: "file".into(), hash: String::new() },
                 &source,
                 &staged.paths,
+                &job,
             )
             .unwrap();
             assert!(backup_prepared_file(
                 &ManifestFile { path: "missing".into(), hash: String::new() },
                 &source,
                 &staged.paths,
+                &job,
             )
             .is_err());
         }
         assert!(!incomplete.exists());
         assert_eq!(fs::read(backup.join(MANIFEST_NAME)).unwrap(), previous_manifest);
         let restored = fixture.path("restored");
-        perform_restore(backup, restored.clone()).unwrap();
+        perform_restore(backup, restored.clone(), &job).unwrap();
         assert_eq!(fs::read(restored.join("file")).unwrap(), b"old");
     }
 
@@ -753,13 +908,14 @@ mod tests {
         let restored = fixture.path("restored");
         fs::create_dir(&backup).unwrap();
         fs::write(backup.join("file"), b"legacy").unwrap();
-        let hash = calculate_hash(&backup.join("file")).unwrap();
+        let job = Job::default();
+        let hash = calculate_hash(&backup.join("file"), &job).unwrap();
         fs::write(
             backup.join(MANIFEST_NAME),
             format!(r#"{{"files":[{{"path":"file","hash":"{hash}"}}],"directories":[]}}"#),
         )
         .unwrap();
-        perform_restore(backup, restored.clone()).unwrap();
+        perform_restore(backup, restored.clone(), &job).unwrap();
         assert_eq!(fs::read(restored.join("file")).unwrap(), b"legacy");
     }
 
@@ -776,7 +932,7 @@ mod tests {
             };
             fs::write(backup.join(MANIFEST_NAME), serde_json::to_vec(&manifest).unwrap()).unwrap();
             let restored = fixture.path("restored");
-            let err = perform_restore(backup.clone(), restored.clone()).unwrap_err();
+            let err = perform_restore(backup.clone(), restored.clone(), &Job::default()).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert!(!restored.exists());
         }
@@ -790,12 +946,13 @@ mod tests {
         let source = fixture.path("source");
         let backup = fixture.path("backup");
         fs::create_dir(&source).unwrap();
-        assert!(perform_backup(source.clone(), vec![source.join("backup")], None).is_err());
+        let job = Job::default();
+        assert!(perform_backup(source.clone(), vec![source.join("backup")], None, &job).is_err());
         let alias = fixture.path("alias");
         symlink(&source, &alias).unwrap();
-        assert!(perform_backup(alias, vec![backup.clone()], None).is_err());
+        assert!(perform_backup(alias, vec![backup.clone()], None, &job).is_err());
         symlink(&fixture.0, source.join("link")).unwrap();
-        assert!(perform_backup(source, vec![backup.clone()], None).is_err());
+        assert!(perform_backup(source, vec![backup.clone()], None, &job).is_err());
         assert!(!backup.exists());
     }
 
@@ -808,7 +965,9 @@ mod tests {
         let destination = fixture.path("copy");
         fs::write(&source, b"secret").unwrap();
         fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
-        atomic_copy(&source, &destination, &calculate_hash(&source).unwrap()).unwrap();
+        let job = Job::default();
+        let hash = calculate_hash(&source, &job).unwrap();
+        atomic_copy(&source, &destination, &hash, Path::new("private"), &job).unwrap();
         assert_eq!(
             fs::metadata(destination).unwrap().permissions().mode() & 0o777,
             0o600

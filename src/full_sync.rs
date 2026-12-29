@@ -4,90 +4,85 @@ use crate::sync_queue::is_internal_path;
 use crate::util::{calculate_hash, validate_local_path, PathState, RemoteSync};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, PartialEq, Eq)]
-enum Difference {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Difference {
     Contents,
     SourceOnly,
     TargetOnly,
     TypeConflict,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Choice {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
     Source,
     Target,
     Skip,
+}
+
+/// Called with the complete comparison, including empty or conflicting results.
+/// Return immediately in those two cases: the choice is ignored. For interactive
+/// selection, the caller is responsible for unblocking the callback on cancellation.
+pub type ChooseSync<'a> = dyn FnMut(&BTreeMap<PathBuf, Difference>) -> io::Result<Choice> + 'a;
+
+fn initial_choice(
+    differences: &BTreeMap<PathBuf, Difference>,
+    job: &crate::Job,
+    choose: &mut ChooseSync<'_>,
+) -> io::Result<Choice> {
+    job.check()?;
+    let choice = choose(differences)?;
+    job.check()?;
+    if differences.values().any(|d| *d == Difference::TypeConflict) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file/directory conflicts must be resolved before initial sync; nothing was changed",
+        ));
+    }
+    Ok(choice)
 }
 
 pub(crate) fn run(
     remote: &RemoteSync,
     roots: &[PathBuf],
     source: &SourceConfig,
+    choose: &mut ChooseSync<'_>,
 ) -> io::Result<BTreeMap<PathBuf, PathState>> {
-    let stdout = io::stdout();
-    let mut output = stdout.lock();
-    writeln!(
-        output,
-        "Initial full SHA256 comparison (extra files are preserved):"
-    )?;
+    let job = remote.job();
     for root in roots {
-        writeln!(
-            output,
-            "  {} -> {}",
-            root.display(),
-            remote.remote_path(root)?
-        )?;
+        job.check()?;
+        job.emit(crate::Event::Comparing {
+            local: root,
+            remote: &remote.remote_path(root)?,
+        });
     }
-    let local = local_snapshot(roots, source.reflect_temporary_file)?;
+    job.check()?;
+    job.emit(crate::Event::Scanning);
+    let local = local_snapshot_filtered(roots, source.reflect_temporary_file, job, |_| Ok(false))?;
+    job.check()?;
     let mut target = remote.snapshot(roots)?;
+    job.check()?;
     filter_snapshot(&mut target, roots, source.reflect_temporary_file);
-    let differences = differences(&local, &target);
-    let mut synchronized: BTreeMap<_, _> = local
-        .iter()
-        .filter(|(path, state)| target.get(*path) == Some(*state))
-        .map(|(path, state)| (path.clone(), state.clone()))
-        .collect();
+    let differences = differences(&local, &target, job)?;
+    let choice = initial_choice(&differences, job, choose)?;
     if differences.is_empty() {
-        writeln!(output, "No differences in the watched scope.")?;
-        return Ok(synchronized);
+        return Ok(local);
     }
-    for (path, difference) in &differences {
-        let label = match difference {
-            Difference::Contents => "contents differ",
-            Difference::SourceOnly => "source only",
-            Difference::TargetOnly => "target only",
-            Difference::TypeConflict => "file/directory conflict",
-        };
-        writeln!(output, "  {label}: {}", path.display())?;
-    }
-    if differences
-        .values()
-        .any(|value| *value == Difference::TypeConflict)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "file/directory conflicts must be resolved before initial sync; nothing was changed",
-        ));
-    }
-    let choice = select(&mut io::stdin().lock(), &mut output)?;
-    if choice == Choice::Skip {
-        return Ok(BTreeMap::new());
-    }
-    drop(output);
-    let (basis, destination) = if choice == Choice::Source {
-        (&local, &target)
-    } else {
-        (&target, &local)
+    let (basis, preserved) = match choice {
+        Choice::Source => (&local, Difference::TargetOnly),
+        Choice::Target => (&target, Difference::SourceOnly),
+        Choice::Skip => return Ok(BTreeMap::new()),
     };
-    for (path, state) in basis {
-        if destination.get(path) == Some(state) {
-            continue;
-        }
+    let changes = differences.iter().filter(|(_, kind)| **kind != preserved);
+    let total = changes.clone().count();
+    for (index, (path, _)) in changes.enumerate() {
+        job.check()?;
+        let state = &basis[path];
         ensure_unchanged(path, target.get(path), remote.path_state(path)?.as_ref())?;
-        ensure_unchanged(path, local.get(path), local_state(path)?.as_ref())?;
+        ensure_unchanged(path, local.get(path), local_state(path, job)?.as_ref())?;
+        job.check()?;
         match state {
             PathState::Directory => {
                 if choice == Choice::Source {
@@ -108,17 +103,25 @@ pub(crate) fn run(
                 }
             }
         }
-        synchronized.insert(path.clone(), state.clone());
+        job.emit(crate::Event::Progress {
+            path,
+            completed: index + 1,
+            total,
+        });
     }
-    Ok(synchronized)
+    job.check()?;
+    // Every item on the chosen side now matches, including unchanged entries.
+    Ok(if choice == Choice::Source { local } else { target })
 }
 
 fn differences(
     source: &BTreeMap<PathBuf, PathState>,
     target: &BTreeMap<PathBuf, PathState>,
-) -> BTreeMap<PathBuf, Difference> {
+    job: &crate::Job,
+) -> io::Result<BTreeMap<PathBuf, Difference>> {
     let mut result = BTreeMap::new();
     for (path, state) in source {
+        job.check()?;
         let difference = match target.get(path) {
             Some(other) if other == state => continue,
             Some(PathState::File(_)) if matches!(state, PathState::File(_)) => Difference::Contents,
@@ -128,11 +131,12 @@ fn differences(
         result.insert(path.clone(), difference);
     }
     for path in target.keys() {
+        job.check()?;
         if !source.contains_key(path) {
             result.insert(path.clone(), Difference::TargetOnly);
         }
     }
-    result
+    Ok(result)
 }
 
 fn excluded(path: &Path, reflect_temporary: bool) -> bool {
@@ -151,44 +155,32 @@ fn filter_snapshot(
     });
 }
 
-fn local_snapshot(
+pub(crate) fn local_snapshot_filtered(
     roots: &[PathBuf],
     reflect_temporary: bool,
-) -> io::Result<BTreeMap<PathBuf, PathState>> {
-    local_snapshot_filtered(roots, reflect_temporary, |_| Ok(false))
-}
-
-pub(crate) fn local_snapshot_filtered(
-    roots: &[PathBuf], reflect_temporary: bool,
+    job: &crate::Job,
     excluded_extra: impl Fn(&Path) -> io::Result<bool>,
 ) -> io::Result<BTreeMap<PathBuf, PathState>> {
     let mut snapshot = BTreeMap::new();
     for root in roots {
-        scan_local_filtered(root, reflect_temporary, true, &mut snapshot, &excluded_extra)?;
+        scan_local_filtered(root, reflect_temporary, true, &mut snapshot, job, &excluded_extra)?;
     }
     Ok(snapshot)
 }
 
-#[cfg(test)]
-fn scan_local(
+fn scan_local_filtered(
     path: &Path,
     reflect_temporary: bool,
     allow_missing: bool,
     snapshot: &mut BTreeMap<PathBuf, PathState>,
-) -> io::Result<()> {
-    scan_local_filtered(path, reflect_temporary, allow_missing, snapshot, &|_| Ok(false))
-}
-
-fn scan_local_filtered(
-    path: &Path, reflect_temporary: bool, allow_missing: bool,
-    snapshot: &mut BTreeMap<PathBuf, PathState>,
+    job: &crate::Job,
     excluded_extra: &impl Fn(&Path) -> io::Result<bool>,
 ) -> io::Result<()> {
-    if excluded_extra(path)? { return Ok(()); }
-    if excluded(path, reflect_temporary) || snapshot.contains_key(path) {
+    job.check()?;
+    if excluded_extra(path)? || excluded(path, reflect_temporary) || snapshot.contains_key(path) {
         return Ok(());
     }
-    let Some(state) = local_state(path)? else {
+    let Some(state) = local_state(path, job)? else {
         return if allow_missing {
             Ok(())
         } else {
@@ -202,17 +194,25 @@ fn scan_local_filtered(
     snapshot.insert(path.to_path_buf(), state);
     if directory {
         for entry in fs::read_dir(path)? {
-            scan_local_filtered(&entry?.path(), reflect_temporary, false, snapshot, excluded_extra)?;
+            scan_local_filtered(
+                &entry?.path(),
+                reflect_temporary,
+                false,
+                snapshot,
+                job,
+                excluded_extra,
+            )?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn local_state(path: &Path) -> io::Result<Option<PathState>> {
+pub(crate) fn local_state(path: &Path, job: &crate::Job) -> io::Result<Option<PathState>> {
+    job.check()?;
     let path = validate_local_path(path)?;
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_dir() => Ok(Some(PathState::Directory)),
-        Ok(metadata) if metadata.is_file() => Ok(Some(PathState::File(calculate_hash(&path)?))),
+        Ok(metadata) if metadata.is_file() => Ok(Some(PathState::File(calculate_hash(&path, job)?))),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -237,37 +237,6 @@ fn ensure_unchanged(
         )));
     }
     Ok(())
-}
-
-fn select(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<Choice> {
-    let mut line = String::new();
-    loop {
-        write!(
-            output,
-            "Initial sync basis: 1 source [Enter], 2 target, 3 skip: "
-        )?;
-        output.flush()?;
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "initial sync selection requires explicit input",
-            ));
-        }
-        match line.trim() {
-            "" if line.ends_with('\n') => return Ok(Choice::Source),
-            "1" => return Ok(Choice::Source),
-            "" => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "press Enter to select the source basis",
-                ));
-            }
-            "2" => return Ok(Choice::Target),
-            "3" => return Ok(Choice::Skip),
-            _ => writeln!(output, "Choose 1, 2, or 3.")?,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -306,6 +275,13 @@ mod tests {
         PathState::File(hash.into())
     }
 
+    fn local_snapshot(
+        roots: &[PathBuf],
+        reflect_temporary: bool,
+    ) -> io::Result<BTreeMap<PathBuf, PathState>> {
+        local_snapshot_filtered(roots, reflect_temporary, &crate::Job::default(), |_| Ok(false))
+    }
+
     #[test]
     fn classifies_hashes_one_sided_paths_and_type_conflicts() {
         let source = BTreeMap::from([
@@ -322,8 +298,9 @@ mod tests {
             (PathBuf::from("target-only"), PathState::Directory),
             (PathBuf::from("conflict"), file("target")),
         ]);
+        let job = crate::Job::default();
         assert_eq!(
-            differences(&source, &target),
+            differences(&source, &target, &job).unwrap(),
             BTreeMap::from([
                 (PathBuf::from("conflict"), Difference::TypeConflict),
                 (PathBuf::from("different"), Difference::Contents),
@@ -332,7 +309,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            differences(&target, &source)[Path::new("conflict")],
+            differences(&target, &source, &job).unwrap()[Path::new("conflict")],
             Difference::TypeConflict
         );
     }
@@ -399,36 +376,42 @@ mod tests {
         assert!(local_snapshot(&[watched.join("link/child")], false).is_err());
         let mut snapshot = BTreeMap::new();
         assert_eq!(
-            scan_local(&watched.join("vanished"), false, false, &mut snapshot)
-                .unwrap_err()
-                .kind(),
+            scan_local_filtered(
+                &watched.join("vanished"),
+                false,
+                false,
+                &mut snapshot,
+                &crate::Job::default(),
+                &|_| Ok(false),
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::NotFound
         );
     }
 
     #[test]
-    fn selection_requires_input_and_repeats_invalid_choices() {
-        let mut output = Vec::new();
-        for input in ["", " ", "invalid\n"] {
-            assert_eq!(
-                select(&mut input.as_bytes(), &mut output)
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::UnexpectedEof
-            );
-        }
-        for (input, expected) in [
-            ("\n", Choice::Source),
-            ("1\n", Choice::Source),
-            ("2\n", Choice::Target),
-            ("3\n", Choice::Skip),
-            ("invalid\n2\n", Choice::Target),
-        ] {
-            assert_eq!(
-                select(&mut input.as_bytes(), &mut output).unwrap(),
-                expected
-            );
-        }
+    fn conflicting_comparison_is_visible_but_cannot_be_applied() {
+        let conflicts = BTreeMap::from([(PathBuf::from("path"), Difference::TypeConflict)]);
+        let mut reported = None;
+        let error = initial_choice(&conflicts, &crate::Job::default(), &mut |items| {
+            reported = items.get(Path::new("path")).copied();
+            Ok(Choice::Source)
+        })
+        .unwrap_err();
+        assert_eq!(reported, Some(Difference::TypeConflict));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn cancellation_while_choosing_prevents_copy() {
+        let job = crate::Job::default();
+        let changes = BTreeMap::from([(PathBuf::from("path"), Difference::Contents)]);
+        let result = initial_choice(&changes, &job, &mut |_| {
+            job.cancel();
+            Ok(Choice::Target)
+        });
+        assert!(result.is_err());
     }
 
     #[test]

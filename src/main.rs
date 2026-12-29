@@ -1,26 +1,20 @@
-mod configure;
-mod full_sync;
-mod local_recovery;
-mod logging;
-mod remote_sync;
-mod sync_queue;
-mod util;
-mod platform;
-mod storage;
-mod ssh;
-mod handoff;
-mod session;
+mod cli_logging;
+mod cli_sync;
 
-use crate::configure::{get_config, BackupConfig};
-use crate::local_recovery::{perform_backup, perform_restore};
-use crate::logging::log_init;
-use crate::remote_sync::remote_sync;
+use handrel::{
+    config_path, credentials, diagnostic, error_code, get_config, list_profiles, load_profile,
+    perform_backup, perform_restore, profile_path, remote_sync, run_transfer, BackupConfig,
+    Direction, Event, Job, TransferOptions, TransferReport, TransferState,
+};
+use cli_logging::log_init;
 use chrono::{Datelike, Local, Timelike};
 use clap::{Parser, Subcommand};
 use log::{info, trace};
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    sync::Arc,
 };
 
 #[derive(Parser, Debug)]
@@ -30,6 +24,9 @@ struct Cli {
     /// 기본 경로 대신 사용할 설정 파일
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    /// 기본 설정 폴더 아래 profiles/이름/config.toml 사용
+    #[arg(long, global = true, conflicts_with = "config")]
+    profile: Option<String>,
     #[arg(long, global = true)]
     json: bool,
 
@@ -43,6 +40,11 @@ enum Commands {
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
+    },
+    /// 현재 프로필의 SSH 비밀번호를 OS 자격 증명 저장소에서 관리합니다.
+    Credential {
+        #[command(subcommand)]
+        command: CredentialCommand,
     },
     /// 백업을 수행합니다.      example: backup --source </temp/source> --targets </temp/backup> </temp/backup2..>
     Backup {
@@ -91,37 +93,54 @@ enum Commands {
 enum ConfigCommand {
     /// 파일이 없어도 사용할 설정 파일의 절대 경로를 출력합니다.
     Path,
+    /// 등록된 프로필 이름을 표시합니다.
+    Profiles,
 }
 
-fn resolve_config_path(explicit: Option<&Path>) -> io::Result<PathBuf> {
-    if let Some(path) = explicit {
-        return std::path::absolute(path);
-    }
+#[derive(Subcommand, Debug)]
+enum CredentialCommand {
+    /// 비밀번호를 화면에 표시하지 않고 입력해 저장합니다.
+    Set,
+    /// 같은 호스트, 포트, 계정에 저장된 비밀번호를 삭제합니다.
+    Delete,
+}
 
-    #[cfg(target_os = "macos")]
-    let directory = crate::platform::home_dir()?.join("Library/Application Support/HandRel");
-    #[cfg(windows)]
-    let directory = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "LOCALAPPDATA must be an absolute path to locate config.toml, or use --config PATH",
-            )
-        })?
-        .join("HandRel");
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let directory = match std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    {
-        Some(path) => path,
-        None => crate::platform::home_dir()?.join(".config"),
+fn cli_event(event: Event<'_>) {
+    match event {
+        Event::Retrying { error, delay } => {
+            eprintln!("SSH/SFTP transfer paused: {error}; retrying in {}s (Ctrl+C stops)", delay.as_secs());
+        }
+        Event::Approval { direction, local, user, host, remote, operations } => {
+            eprintln!("Initial {} approval: local {} ↔ {user}@{host}:{remote}", direction.as_str(), local.display());
+            for operation in operations {
+                eprintln!("  {}: {:?} → {:?}", operation.path, operation.old, operation.new);
+            }
+        }
+        Event::Comparing { local, remote } => println!("  {} -> {remote}", local.display()),
+        _ => {}
     }
-    .join("handrel");
+}
 
-    std::path::absolute(directory.join("config.toml"))
+fn print_transfer(report: &TransferReport, json: bool) -> io::Result<()> {
+    if let Some(error) = &report.error { eprintln!("{error}"); }
+    if json {
+        println!("{}", serde_json::to_string(report).map_err(io::Error::other)?);
+    } else {
+        let direction = report.direction.as_str();
+        let state = match report.state {
+            TransferState::Completed => "COMPLETED",
+            TransferState::NeedsApproval => "NEEDS_APPROVAL",
+            TransferState::Conflict => "CONFLICT",
+            TransferState::Failed => "FAILED",
+            TransferState::Cancelled => "CANCELLED",
+        };
+        eprintln!("{direction} {state}: changed={} deleted={} conflicts={}{}", report.changed, report.deleted, report.conflicts,
+            report.shutdown.as_ref().map(|outcome| format!(" shutdown={outcome}")).unwrap_or_default());
+        if let Some(approval) = &report.approval_digest {
+            eprintln!("Review both snapshots, then rerun handrel {direction} --approve-initial {approval}");
+        }
+    }
+    Ok(())
 }
 
 
@@ -151,16 +170,23 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(code) => std::process::ExitCode::from(code),
         Err(err) => {
-            eprintln!("Error: {}", logging::diagnostic(&err));
-            std::process::ExitCode::from(handoff::error_code(&err))
+            eprintln!("Error: {}", diagnostic(&err));
+            std::process::ExitCode::from(error_code(&err))
         }
     }
 }
 
 fn run() -> io::Result<u8> {
     let cli = Cli::parse();
-    let config_path = || resolve_config_path(cli.config.as_deref());
-    let _log_handle = if matches!(&cli.command, Commands::Config { .. }) {
+    let path = || match cli.profile.as_deref() {
+        Some(name) => profile_path(name),
+        None => config_path(cli.config.as_deref()),
+    };
+    let load = || match cli.profile.as_deref() {
+        Some(name) => load_profile(name),
+        None => get_config(&path()?),
+    };
+    let log_handle = if matches!(&cli.command, Commands::Config { .. } | Commands::Credential { .. }) {
         None
     } else {
         let handle = log_init(PathBuf::from("log/handrel.log"))?;
@@ -178,38 +204,56 @@ fn run() -> io::Result<u8> {
         Some(handle)
     };
 
+    let watching = Arc::new(AtomicBool::new(matches!(cli.command, Commands::Sync { all: false })));
+    let watch_status = watching.clone();
+    let job = Job::default().with_observer(move |event| match event {
+        Event::Watching => watch_status.store(true, Ordering::SeqCst),
+        other => cli_event(other),
+    });
+    let prompting = Arc::new(AtomicBool::new(false));
+    if log_handle.is_some() {
+        let job = job.clone();
+        let prompting = prompting.clone();
+        ctrlc::set_handler(move || {
+            job.cancel();
+            // Only the terminal adapter can be blocked on a stdin selection.
+            if prompting.load(Ordering::SeqCst) { std::process::exit(130); }
+        }).map_err(io::Error::other)?;
+    }
     let is_pull = matches!(&cli.command, Commands::Pull { .. });
     match cli.command {
-        Commands::Config { command: ConfigCommand::Path } => {
-            println!("{}", config_path()?.display());
+        Commands::Config { command: ConfigCommand::Path } => println!("{}", path()?.display()),
+        Commands::Config { command: ConfigCommand::Profiles } => {
+            for profile in list_profiles()? { println!("{profile}"); }
+        }
+        Commands::Credential { command } => {
+            let target = load()?.target;
+            match command {
+                CredentialCommand::Set => {
+                    let password = rpassword::prompt_password("SSH password: ")?;
+                    credentials::set_password(&target, &password)?;
+                }
+                CredentialCommand::Delete => credentials::delete_password(&target)?,
+            }
         }
         Commands::Handoff { approve_initial, wait, shutdown_source }
         | Commands::Pull { approve_initial, wait, shutdown_source } => {
-            let (config_path, config) = match config_path().and_then(|path| {
-                let config = configure::get_transfer_config(&path)?;
-                Ok((path, config))
-            }) {
-                Ok(loaded) => loaded,
+            let direction = if is_pull { Direction::Pull } else { Direction::Handoff };
+            let options = TransferOptions { approve_initial: approve_initial.as_deref(), wait, shutdown_source };
+            let report = match path().and_then(|path| run_transfer(&path, direction, options, &job)) {
+                Ok(report) => report,
                 Err(error) => {
-                    eprintln!("Error: {}", logging::diagnostic(&error));
+                    eprintln!("Error: {}", diagnostic(&error));
                     return Ok(2);
                 }
             };
-            handoff::interrupt_handler()?;
-            return handoff::run(
-                &config,
-                &config_path,
-                is_pull,
-                approve_initial,
-                wait,
-                shutdown_source,
-                cli.json,
-            );
+            print_transfer(&report, cli.json)?;
+            return Ok(report.code);
         }
         Commands::Backup { source, targets } => {
-            let config = match config_path().and_then(|path| get_config(&path)) {
+            let config = match load() {
                 Ok(config) => Some(config),
-                Err(_) if source.is_some() && targets.is_some() => None,
+                Err(_) if cli.profile.is_none() && source.is_some() && targets.is_some() => None,
                 Err(err) => return Err(err),
             };
             let thread_limit = config.as_ref().and_then(|c| c.system.applier_thread);
@@ -217,16 +261,34 @@ fn run() -> io::Result<u8> {
             if targets.len() == 1 {
                 info!("Tip: 대상 디렉토리는 2개 이상을 권장합니다.");
             }
-            perform_backup(source, targets, thread_limit)?;
+            perform_backup(source, targets, thread_limit, &job)?;
         }
         Commands::Restore {
             backup_path,
             restore_to,
         } => {
-            perform_restore(backup_path, restore_to)?;
+            perform_restore(backup_path, restore_to, &job)?;
         }
         Commands::Sync { all } => {
-            remote_sync(get_config(&config_path()?)?, all)?;
+            let config = load()?;
+            let result = if all {
+                println!("Initial full SHA256 comparison (extra files are preserved):");
+                remote_sync(config, &job, Some(&mut |differences| {
+                    prompting.store(true, Ordering::SeqCst);
+                    if job.is_cancelled() { std::process::exit(130); }
+                    let choice = cli_sync::choose(differences);
+                    prompting.store(false, Ordering::SeqCst);
+                    choice
+                }))
+            } else {
+                remote_sync(config, &job, None)
+            };
+            if let Err(error) = result {
+                // Ctrl+C stops a running watcher normally, but cancels an unfinished initial sync.
+                if error_code(&error) != 130 || !watching.load(Ordering::SeqCst) {
+                    return Err(error);
+                }
+            }
         }
     }
 

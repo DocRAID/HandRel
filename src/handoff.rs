@@ -7,20 +7,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::{Event, Job};
 use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 pub(crate) type Snapshot = BTreeMap<String, PathState>;
-
-pub fn interrupt_handler() -> io::Result<()> {
-    ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst)).map_err(io::Error::other)
-}
-
-pub(crate) fn interrupted() -> io::Result<()> {
-    if INTERRUPTED.load(Ordering::SeqCst) { Err(failure(130, "foreground transfer interrupted; durable progress retained")) } else { Ok(()) }
-}
 
 pub fn digest(value: &impl Serialize) -> io::Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value).map_err(io::Error::other)?)))
@@ -97,7 +88,7 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> io::Result<()> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Operation {
+pub struct Operation {
     pub path: String,
     pub old: Option<PathState>,
     pub new: Option<PathState>,
@@ -198,7 +189,6 @@ impl Scope {
     }
 
     fn excluded(&self, path: &Path) -> io::Result<bool> {
-        interrupted()?;
         let relative = self.relative(path)?;
         for ancestor in Path::new(&relative).ancestors() {
             let name = ancestor.to_str().ok_or_else(|| failure(2, "non-UTF8 transfer name"))?;
@@ -209,7 +199,7 @@ impl Scope {
     }
 
     fn snapshots(&self, config: &Config, remote: &RemoteSync, pull: bool, active: Option<&Transfer>) -> io::Result<(Snapshot, Snapshot)> {
-        interrupted()?;
+        remote.job().check()?;
         let convert = |entries: BTreeMap<PathBuf, PathState>| entries.into_iter().map(|(path, state)| self.relative(&path).map(|path| (path, state))).collect::<io::Result<Snapshot>>();
         let mut staging = BTreeSet::new();
         if let Some(active) = active {
@@ -222,7 +212,7 @@ impl Scope {
             }
         }
         let excluded = |path: &Path| if staging.contains(path) { Ok(true) } else { self.excluded(path) };
-        let local = convert(crate::full_sync::local_snapshot_filtered(&self.roots, config.source.reflect_temporary_file, excluded)?)?;
+        let local = convert(crate::full_sync::local_snapshot_filtered(&self.roots, config.source.reflect_temporary_file, remote.job(), excluded)?)?;
         let target = convert(remote.snapshot_filtered(&self.roots, excluded)?)?;
         validate_snapshot(&local)?;
         validate_snapshot(&target)?;
@@ -233,63 +223,97 @@ impl Scope {
     }
 }
 
-#[derive(Serialize)]
-struct ResultReport {
-    state: &'static str,
-    direction: &'static str,
-    changed: usize,
-    deleted: usize,
-    conflicts: usize,
-    approval_digest: Option<String>,
-    shutdown: Option<String>,
-    error: Option<String>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction { Handoff, Pull }
+
+impl Direction {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Handoff => "handoff", Self::Pull => "pull" }
+    }
 }
 
-pub fn run(config: &Config, config_path: &Path, pull: bool, approve_initial: Option<String>, wait: bool, shutdown_source: bool, json: bool) -> io::Result<u8> {
-    let mut report = ResultReport { state: "FAILED", direction: if pull { "pull" } else { "handoff" }, changed: 0, deleted: 0, conflicts: 0, approval_digest: None, shutdown: None, error: None };
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TransferState { Failed, NeedsApproval, Conflict, Cancelled, Completed }
+
+#[derive(Default)]
+pub struct TransferOptions<'a> {
+    pub approve_initial: Option<&'a str>,
+    pub wait: bool,
+    pub shutdown_source: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TransferReport {
+    #[serde(skip)]
+    pub code: u8,
+    pub state: TransferState,
+    pub direction: Direction,
+    pub changed: usize,
+    pub deleted: usize,
+    pub conflicts: usize,
+    pub approval_digest: Option<String>,
+    pub shutdown: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Configuration errors are returned directly. Once started, even interrupted jobs
+/// return a report so callers can distinguish a verified transfer from a failed shutdown.
+pub fn run_transfer(config_path: &Path, direction: Direction, options: TransferOptions<'_>, job: &Job) -> io::Result<TransferReport> {
+    let config = crate::configure::get_transfer_config(config_path)?;
+    let mut report = TransferReport {
+        code: 0, state: TransferState::Failed, direction, changed: 0, deleted: 0, conflicts: 0,
+        approval_digest: None, shutdown: None, error: None,
+    };
     let result = (|| {
-        if approve_initial.as_deref().is_some_and(|approval| !is_digest(approval)) { return Err(failure(2, "--approve-initial requires the complete lowercase SHA-256 digest")); }
-        let scope = Scope::new(config)?;
+        job.check()?;
+        if options.approve_initial.is_some_and(|approval| !is_digest(approval)) {
+            return Err(failure(2, "--approve-initial requires the complete lowercase SHA-256 digest"));
+        }
+        let scope = Scope::new(&config)?;
         let (store, mut record) = Store::open(&config.handoff.state_dir, &scope.key)?;
         let delay = config.handoff.reconnect_delay()?;
         loop {
-            interrupted()?;
-            let mut remote = RemoteSync::new(config.clone());
+            job.check()?;
+            let mut remote = RemoteSync::new(config.clone(), job.clone());
             let attempt = connect(&mut remote).and_then(|()| {
-                transfer(config, config_path, &scope, &store, &mut record, &remote, pull, approve_initial.as_deref(), shutdown_source, &mut report)
+                transfer(&config, config_path, &scope, &store, &mut record, &remote, &options, &mut report)
             });
             match attempt {
-                Err(error) if wait && retryable(&error) => {
-                    eprintln!("SSH/SFTP transfer paused: {error}; retrying in {}s (Ctrl+C stops)", delay.as_secs());
+                Err(error) if options.wait && retryable(&error) => {
+                    job.emit(Event::Retrying { error: &error, delay });
                     let start = Instant::now();
-                    while start.elapsed() < delay { interrupted()?; std::thread::sleep(Duration::from_millis(100).min(delay.saturating_sub(start.elapsed()))); }
+                    while start.elapsed() < delay {
+                        job.check()?;
+                        std::thread::sleep(Duration::from_millis(100).min(delay.saturating_sub(start.elapsed())));
+                    }
                 }
                 result => return result,
             }
         }
     })();
-    let code = match result {
+    report.code = match result {
         Ok(code) => code,
         Err(error) => {
             let code = error_code(&error);
-            report.state = match code { 3 => "CONFLICT", 5 | 130 => "CANCELLED", 6 => report.state, _ => "FAILED" };
+            report.state = match code {
+                3 => TransferState::Conflict,
+                5 | 130 => TransferState::Cancelled,
+                6 => report.state,
+                _ => TransferState::Failed,
+            };
             if code == 3 && report.conflicts == 0 { report.conflicts = 1; }
             report.error = Some(error.to_string());
-            eprintln!("{error}");
             code
         }
     };
-    if json { println!("{}", serde_json::to_string(&report).map_err(io::Error::other)?); }
-    else {
-        eprintln!("{} {}: changed={} deleted={} conflicts={}{}", report.direction, report.state, report.changed, report.deleted, report.conflicts,
-            report.shutdown.as_ref().map(|outcome| format!(" shutdown={outcome}")).unwrap_or_default());
-        if let Some(approval) = &report.approval_digest { eprintln!("Review both snapshots, then rerun handrel {} --approve-initial {approval}", report.direction); }
-    }
-    Ok(code)
+    Ok(report)
 }
 
 fn connect(remote: &mut RemoteSync) -> io::Result<()> {
     remote.connect().map_err(|error| {
+        if remote.job().is_cancelled() { return failure(130, "operation cancelled"); }
         if let Some(error) = error.downcast_ref::<crate::ssh::ConnectError>() {
             if error.kind == crate::ssh::ConnectErrorKind::Unavailable {
                 return io::Error::new(io::ErrorKind::ConnectionRefused, error.to_string());
@@ -300,7 +324,11 @@ fn connect(remote: &mut RemoteSync) -> io::Result<()> {
     })
 }
 
-fn transfer(config: &Config, config_path: &Path, scope: &Scope, store: &Store, record: &mut Record, remote: &RemoteSync, pull: bool, approval: Option<&str>, shutdown: bool, report: &mut ResultReport) -> io::Result<u8> {
+fn transfer(config: &Config, config_path: &Path, scope: &Scope, store: &Store, record: &mut Record, remote: &RemoteSync, options: &TransferOptions<'_>, report: &mut TransferReport) -> io::Result<u8> {
+    let job = remote.job();
+    let pull = report.direction == Direction::Pull;
+    let shutdown = options.shutdown_source;
+    job.emit(Event::Scanning);
     let (source, target) = scope.snapshots(config, remote, pull, record.active.as_ref())?;
     if source.is_empty() && record.baseline.is_none() { return Err(failure(2, "initial sending scope is missing or entirely excluded; no baseline or shutdown was authorized")); }
     if let Some(active) = &mut record.active {
@@ -316,12 +344,15 @@ fn transfer(config: &Config, config_path: &Path, scope: &Scope, store: &Store, r
         report.deleted = operations.len() - report.changed;
         if record.baseline.is_none() {
             let required = digest(&(&scope.key, pull, &source, &target))?;
-            if approval != Some(required.as_str()) {
-                report.state = "NEEDS_APPROVAL";
-                eprintln!("Initial {} approval: local {} ↔ {}@{}:{}",
-                    report.direction, scope.root.display(), config.target.target_user.as_deref().unwrap_or(""),
-                    config.target.target_ip.as_deref().unwrap_or(""), config.target.target_working_dir.as_deref().unwrap_or(""));
-                for operation in &operations { eprintln!("  {}: {:?} → {:?}", operation.path, operation.old, operation.new); }
+            if options.approve_initial != Some(required.as_str()) {
+                report.state = TransferState::NeedsApproval;
+                job.emit(Event::Approval {
+                    direction: report.direction, local: &scope.root,
+                    user: config.target.target_user.as_deref().unwrap_or(""),
+                    host: config.target.target_ip.as_deref().unwrap_or(""),
+                    remote: config.target.target_working_dir.as_deref().unwrap_or(""),
+                    operations: &operations,
+                });
                 report.approval_digest = Some(required);
                 return Ok(3);
             }
@@ -336,19 +367,24 @@ fn transfer(config: &Config, config_path: &Path, scope: &Scope, store: &Store, r
         report.deleted = active.operations.len() - report.changed;
     }
     while record.active.as_ref().unwrap().cursor < record.active.as_ref().unwrap().operations.len() {
-        interrupted()?;
-        let active = record.active.as_mut().unwrap();
-        let operation = active.operations[active.cursor].clone();
-        let token = digest(&(&active.staging_id, &operation))?;
-        active.pending = true;
+        job.check()?;
+        record.active.as_mut().unwrap().pending = true;
         store.save(record)?;
-        apply(remote, scope, &operation, pull, &token)?;
         let active = record.active.as_mut().unwrap();
+        let operation = &active.operations[active.cursor];
+        let token = digest(&(&active.staging_id, operation))?;
+        apply(remote, scope, operation, pull, &token)?;
         active.cursor += 1;
         active.pending = false;
         store.save(record)?;
+        let active = record.active.as_ref().unwrap();
+        job.emit(Event::Progress {
+            path: Path::new(&active.operations[active.cursor - 1].path),
+            completed: active.cursor, total: active.operations.len(),
+        });
     }
-    interrupted()?;
+    job.check()?;
+    job.emit(Event::Verifying);
     let (source, target) = scope.snapshots(config, remote, pull, record.active.as_ref())?;
     let active = record.active.as_ref().unwrap();
     if source != active.source || target != active.expected_target() {
@@ -358,7 +394,7 @@ fn transfer(config: &Config, config_path: &Path, scope: &Scope, store: &Store, r
     record.baseline = Some(source);
     record.active = None;
     store.save(record)?;
-    report.state = "COMPLETED";
+    report.state = TransferState::Completed;
     if shutdown {
         let shutdown_snapshot = digest(&(pull, record.baseline.as_ref().unwrap()))?;
         if record.shutdown_snapshot.as_ref() == Some(&shutdown_snapshot) {
@@ -379,7 +415,7 @@ fn transfer(config: &Config, config_path: &Path, scope: &Scope, store: &Store, r
                 return Err(failure(6, format!("transfer verified; source shutdown unavailable: {error}")));
             }
         };
-        interrupted()?;
+        job.check()?;
         record.shutdown = Some("UNKNOWN".into());
         record.shutdown_snapshot = Some(shutdown_snapshot);
         store.save(record).map_err(|error| failure(6, format!("transfer verified; shutdown fence durability is unknown, no native request was made: {error}")))?;
@@ -398,7 +434,8 @@ fn transfer(config: &Config, config_path: &Path, scope: &Scope, store: &Store, r
 
 fn apply(remote: &RemoteSync, scope: &Scope, operation: &Operation, pull: bool, token: &str) -> io::Result<()> {
     let path = scope.root.join(&operation.path);
-    let actual = if pull { crate::full_sync::local_state(&path)? } else { remote.path_state(&path)? };
+    let actual = if pull { crate::full_sync::local_state(&path, remote.job())? } else { remote.path_state(&path)? };
+    remote.job().check()?;
     if actual != operation.old { return Err(failure(3, format!("destination changed before publication: {}", path.display()))); }
     match &operation.new {
         Some(PathState::File(hash)) if pull => remote.download_file_staged(&path, hash, operation.old.as_ref(), token),
