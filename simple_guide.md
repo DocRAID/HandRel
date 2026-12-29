@@ -5,6 +5,9 @@
 `cargo install --path . --locked` 로 설치할 수 있습니다.
 
 
+Windows는 Rust MSVC, Visual Studio C++ 빌드 도구와 Windows SDK, Strawberry Perl이 필요합니다.
+로컬 경로는 `working_dir = "C:/work"`처럼 지정하세요. UNC 경로, 정션 및 기타 재분석 지점은 지원하지 않습니다.
+
 Linux에서는 OpenSSL을 vendored 방식으로 빌드하므로 C 컴파일러, make, Perl, pkg-config도 필요합니다
 (Debian/Ubuntu: `build-essential perl pkg-config`). 시스템 OpenSSL 개발 패키지는 필수가 아닙니다.
 
@@ -33,7 +36,7 @@ handrel config path
 
 ### 시작 전에
 
-- 상대 PC에는 일반 OpenSSH 서버와 SFTP가 지원되어야 합니다.
+- 상대 PC에 OpenSSH 서버와 SFTP가 필요합니다. 업로드에는 `fsync@openssh.com`, 기존 파일 교체에는 `posix-rename@openssh.com` 지원도 필요합니다.
 - 두 PC가 SSH로 연결할 수 있어야 하며, `--wait` 옵션은 연결이 되기까지 기다리는 옵션입니다.
 - 위에서 확인한 `config.toml`에 `[source]`, `[target]`, `[system]`을 설정합니다.
 - `[source]`는 **이 PC의 폴더**, `[target]`은 **접속할 원격 PC와 폴더**입니다.
@@ -89,7 +92,8 @@ handrel pull --shutdown-source
 
 종료 옵션을 쓰지 않으면 종료를 요청하지 않습니다.
 이 PC를 종료하려면 설정의 `[handoff]`에 `allow_source_shutdown = true`도 필요합니다.
-원격 PC 종료는 `handrel pull --shutdown-source` 옵션과 SSH 계정의 실행·종료 권한만 있으면 됩니다.
+원격 PC 종료에는 `handrel pull --shutdown-source` 옵션과 SSH 계정의 실행·종료 권한이 필요합니다.
+Windows PC에 대한 원격 종료 요청은 Windows 빌드에서만 가능합니다. 일반 파일 전송에는 이 제한이 없습니다.
 
 ## 2. Sync — 내 파일의 변경을 계속 보내기
 

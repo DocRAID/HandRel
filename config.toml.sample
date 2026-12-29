@@ -39,7 +39,7 @@ delete_policy = "tracked-only"
 
 allow_source_shutdown = true
 # Linux: /usr/bin/systemctl --no-ask-password poweroff; macOS: /sbin/shutdown -h now.
-# Windows: 기본 shutdown.exe /s /t 0.
+# Windows 원격 종료: Windows 빌드에서만 shutdown.exe /s /t 0.
 
 # 보호 경로는 기본 거부. true여도 권한 상승하지 않으며 일반 작업 폴더에는 false 권장.
 allow_protected_paths = false

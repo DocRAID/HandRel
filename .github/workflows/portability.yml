@@ -20,11 +20,16 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || 15 }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Select native Perl for vendored OpenSSL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe" >> $env:GITHUB_ENV
       - name: Native build
         run: cargo build --locked --bin handrel
       - name: Scoped native unit and CLI checks
@@ -61,7 +66,7 @@ jobs:
   windows11:
     if: github.event_name == 'workflow_dispatch' && inputs.windows11
     runs-on: [self-hosted, Windows, X64, windows11]
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -70,6 +75,7 @@ jobs:
         run: |
           $os = Get-CimInstance Win32_OperatingSystem
           if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000) { throw 'Windows 11 workstation required, not hosted Server' }
+      - uses: Swatinem/rust-cache@v2
       - name: Native ordinary-user unit and CLI checks
         shell: pwsh
         run: |

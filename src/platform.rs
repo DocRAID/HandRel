@@ -42,31 +42,22 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
     crate::storage::create_directory_tree(path)
 }
 
+#[cfg(unix)]
 pub fn sync_directory(path: &Path) -> io::Result<()> {
     let directory = crate::storage::open_directory(path)?;
     sync_directory_handle(&directory)
 }
 
+#[cfg(unix)]
 pub(crate) fn sync_directory_handle(directory: &Dir) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        // Capability directory handles may be O_PATH, which fsync cannot flush.
-        let readable = directory.open(".")?;
-        // In particular, macOS directories need fsync, not regular-file F_FULLFSYNC.
-        if unsafe { libc::fsync(readable.as_raw_fd()) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+    use std::os::fd::AsRawFd;
+    // Capability directory handles may be O_PATH, which fsync cannot flush.
+    let readable = directory.open(".")?;
+    // In particular, macOS directories need fsync, not regular-file F_FULLFSYNC.
+    if unsafe { libc::fsync(readable.as_raw_fd()) } == -1 {
+        return Err(io::Error::last_os_error());
     }
-    #[cfg(windows)]
-    {
-        let _ = directory;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Windows has no supported directory fsync; use write-through publication",
-        ))
-    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -135,7 +126,7 @@ mod private_windows {
     use super::*;
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
     use std::sync::atomic::{AtomicU64, Ordering};
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
     use windows_sys::Win32::Security::*;
@@ -234,6 +225,7 @@ mod private_windows {
 }
 
 
+#[cfg(any(unix, test))]
 fn native_output(command: &mut std::process::Command) -> io::Result<Vec<u8>> {
     let output = command.output().map_err(|error| io::Error::new(error.kind(), format!("cannot start {command:?}: {}", crate::logging::diagnostic(&error))))?;
     if !output.status.success() {
@@ -290,6 +282,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn regular_file_is_not_a_directory_barrier() {
         assert!(sync_directory(Path::new(file!())).is_err());

@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 const TEST_NAME: &str =
     "remote_sync::ssh_recovery_test::interrupted_upload_replays_durable_queue";
@@ -98,6 +98,13 @@ impl InterruptedProxy {
                     for entry in fs::read_dir(&remote_dir)? {
                         let entry = entry?;
                         if entry.file_name().to_string_lossy().starts_with("payload.handrel-") {
+                            // NTFS directory entries can report zero until sshd closes the writer.
+                            #[cfg(windows)]
+                            let length = {
+                                use std::os::windows::fs::OpenOptionsExt;
+                                fs::OpenOptions::new().access_mode(0).open(entry.path())?.metadata()?.len()
+                            };
+                            #[cfg(not(windows))]
                             let length = entry.metadata()?.len();
                             if length > 0 {
                                 return Ok(length);
@@ -179,7 +186,7 @@ fn verify_posix_rename(root: &Path, server: &OpenSsh, user: &str, available: boo
     fs::create_dir(&directory).unwrap();
     fs::write(directory.join("keep"), b"preserved").unwrap();
     assert!(crate::ssh::posix_rename(
-        &session, temporary.to_str().unwrap(), directory.to_str().unwrap(),
+        &session, &process::sftp_path(&temporary), &process::sftp_path(&directory),
     ).is_err());
     assert_eq!(fs::read(&temporary).unwrap(), b"retry");
     assert_eq!(fs::read(&destination).unwrap(), b"new");
@@ -205,12 +212,11 @@ fn run_recovery(root: &Path) {
     fs::write(destination.join("payload"), old).unwrap();
     let server = OpenSsh::sftp(root, false);
     let user = process::user();
-    verify_posix_rename(root, &server, &user, !cfg!(windows));
+    verify_posix_rename(root, &server, &user, true);
     let denied_root = root.join("rename-disabled");
     fs::create_dir(&denied_root).unwrap();
     let denied = OpenSsh::sftp(&denied_root, true);
     verify_posix_rename(&denied_root, &denied, &user, false);
-    drop(denied);
     let config = Config {
         source: SourceConfig {
             working_dir: Some(source.to_str().unwrap().into()),
@@ -246,13 +252,23 @@ fn run_recovery(root: &Path) {
         FileAction { act: ActionDetermine::ModifyFile, path: local.clone(), dest: None, tracker: None },
         SystemTime::now(),
     ).unwrap();
-    #[cfg(windows)] {
-        let remote = RemoteSync::new(config.clone()); apply_until_stopped(remote, Arc::clone(&queue));
-        assert_eq!(fs::read(destination.join("payload")).unwrap(), old);
-        assert!(queue.lock().unwrap().front().unwrap().is_some()); drop(queue);
-        assert!(ActionQueue::open(&config).unwrap().front().unwrap().is_some());
-    }
-    #[cfg(not(windows))] {
+    // Test extension denial independently of the host OS, then retry on the normal server.
+    let mut restricted = config.clone();
+    restricted.target.target_port = Some(denied.address.port());
+    restricted.target.target_known_hosts = Some(denied_root.join("known_hosts"));
+    restricted.target.target_ssh_key = Some(denied_root.join("client_key").to_str().unwrap().into());
+    let mut remote = RemoteSync::new(restricted);
+    remote.connect().unwrap();
+    let new_file = source.join("new-file");
+    fs::write(&new_file, b"new").unwrap();
+    remote.upload_file(&new_file).unwrap();
+    assert_eq!(fs::read(destination.join("new-file")).unwrap(), b"new");
+    apply_until_stopped(remote, Arc::clone(&queue));
+    assert_eq!(fs::read(destination.join("payload")).unwrap(), old);
+    assert!(queue.lock().unwrap().front().unwrap().is_some());
+    drop(denied);
+    drop(queue);
+    let queue = Arc::new(Mutex::new(ActionQueue::open(&config).unwrap()));
     let mut proxy = InterruptedProxy::start(server.address, destination.clone());
     let host_key = fs::read_to_string(root.join("host_key.pub")).unwrap();
     fs::OpenOptions::new().append(true).open(root.join("known_hosts")).unwrap()
@@ -291,7 +307,6 @@ fn run_recovery(root: &Path) {
     let pending = reopened.front().unwrap();
     let persisted: serde_json::Value = serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
     assert!(pending.is_none()); assert!(persisted["actions"].as_array().unwrap().is_empty());
-    }
 }
 
 #[test]

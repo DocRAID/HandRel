@@ -413,7 +413,10 @@ fn apply(remote: &RemoteSync, scope: &Scope, operation: &Operation, pull: bool, 
                 PathState::Directory => directory.remove_dir(name)?,
                 PathState::File(_) => directory.remove_file(name)?,
             }
-            crate::platform::sync_directory_handle(&directory)
+            // Windows has no directory fsync. The next journal write uses write-through.
+            #[cfg(unix)]
+            crate::platform::sync_directory_handle(&directory)?;
+            Ok(())
         }
         None => remote.remove_verified(&path, operation.old.as_ref().unwrap()),
     }.map_err(|error| {

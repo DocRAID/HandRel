@@ -82,7 +82,8 @@ allow_protected_paths = false
 - `applier_thread`: 로컬 백업 워커 수. 원격 전송은 단일 워커
 - `target_password` & `target_ssh_key` : 로그인 옵션 택1, 비밀번호가 있으면 키보다 우선하며, 실패해도 키 인증으로 전환하지 않습니다.
 
-대상 서버는 OpenSSH `posix-rename@openssh.com`, `fsync@openssh.com` 지원이 필요합니다.
+업로드에는 SFTP 서버의 `fsync@openssh.com` 지원이 필요합니다. 기존 파일 교체에는 `posix-rename@openssh.com`도 필요합니다.
+교체를 지원하지 않는 서버에서도 새 파일은 전송할 수 있지만, 기존 파일을 먼저 삭제해 덮어쓰지는 않습니다.
 SSH 포트와 서버 신뢰 파일은 `target_port`, `target_known_hosts`로 지정할 수 있습니다(기본 22, 현재 사용자 홈의 `.ssh/known_hosts`).
 
 ## Detail-Useage
@@ -126,7 +127,8 @@ handrel --json handoff                      # 최종 결과만 JSON으로 stdout
 일시적인 연결·전송 실패만 다시 시도하고, 완료하면 종료합니다. **Ctrl+C**로 중단합니다.
 
 원격 종료는 `handrel pull --shutdown-source`를 명시했을 때 SSH 계정 권한으로 요청합니다.
-별도 허용 파일은 필요하지 않습니다 Linux·macOS·Windows를 지원합니다.
+별도 허용 파일은 필요하지 않습니다. Windows 원격 종료는 Windows 빌드에서만 지원합니다.
+Linux·macOS 빌드는 `uname -s`로 상대 OS를 확인할 수 없으면 PowerShell을 호출하지 않고 종료 요청만 거부합니다.
 Linux는 `/usr/bin/systemctl --no-ask-password poweroff`,
 macOS는 `/sbin/shutdown -h now`
 Windows는 `shutdown.exe /s /t 0`
@@ -159,6 +161,10 @@ handrel sync --all
 ```sh
 cargo install --path . --locked
 ```
+
+Windows에서는 Rust MSVC, Visual Studio C++ 빌드 도구(Windows SDK 포함), [Strawberry Perl](https://strawberryperl.com/)이 필요합니다.
+Ed25519 인증을 위해 OpenSSL을 함께 빌드합니다. Git Bash의 Perl 대신 Windows용 Perl을 사용하세요.
+외부 vcpkg가 설치되어 있다면 PowerShell에서 설치 전에 `$env:VCPKGRS_DISABLE = "1"`을 설정하세요.
 
 Linux는 OpenSSL을 vendored 방식으로 빌드합니다. Rust 외에 C 컴파일러, make, Perl, pkg-config가 필요합니다
 (Debian/Ubuntu 예: `build-essential perl pkg-config`). 별도 시스템 OpenSSL 개발 패키지는 필수가 아닙니다.

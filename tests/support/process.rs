@@ -88,14 +88,21 @@ mod tests {
 
 pub fn checked(mut command: Command) {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut process = Process(command.spawn().unwrap()); let deadline = Instant::now() + Duration::from_secs(15);
+    let mut process = Process(command.spawn().unwrap()); let deadline = Instant::now() + Duration::from_secs(45);
     let status = loop { if let Some(status) = process.0.try_wait().unwrap() { break status; } assert!(Instant::now() < deadline, "command deadline: {command:?}"); std::thread::sleep(Duration::from_millis(5)); };
     let mut error = String::new(); std::io::Read::read_to_string(&mut process.0.stderr.take().unwrap(), &mut error).unwrap();
     assert!(status.success(), "{command:?}: {error}");
 }
 pub fn keys(root: &Path) {
     for name in ["host_key", "client_key"] {
-        let mut command = Command::new(executable("ssh-keygen")); command.args(["-q", "-t", "rsa", "-b", "3072", "-m", "PEM", "-N", "", "-f"]).arg(root.join(name)); checked(command);
+        let mut command = Command::new(executable("ssh-keygen"));
+        if cfg!(windows) && name == "client_key" {
+            command.args(["-q", "-t", "ed25519"]);
+        } else {
+            command.args(["-q", "-t", "rsa", "-b", "3072", "-m", "PEM"]);
+        }
+        command.args(["-N", "", "-f"]).arg(root.join(name));
+        checked(command);
     }
 }
 pub struct OpenSsh { pub child: Process, pub address: SocketAddr }

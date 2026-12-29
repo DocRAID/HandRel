@@ -61,11 +61,16 @@ fn identical_initial_scopes_require_snapshot_approval() {
 fn initial_pull_and_denied_shutdown_preserve_verified_transfer() {
     let mut lab = Lab::new();
     fs::write(lab.root.join("remote/file"), b"remote source").unwrap();
+    fs::create_dir(lab.root.join("remote/tracked")).unwrap();
+    fs::write(lab.root.join("remote/tracked/old"), b"tracked").unwrap();
     lab.approve("pull");
     assert_eq!(fs::read(lab.root.join("local/file")).unwrap(), b"remote source");
+    fs::remove_dir_all(lab.root.join("remote/tracked")).unwrap();
     fs::write(lab.root.join("remote/.handrel-shutdown.toml"), b"ordinary user data").unwrap();
     let (code, result) = lab.cli(&["pull"]);
     assert_eq!(code, 0, "{result}; {}", lab.logs());
+    assert_eq!(result["deleted"], 2);
+    assert!(!lab.root.join("local/tracked").exists());
     assert_eq!(fs::read(lab.root.join("local/.handrel-shutdown.toml")).unwrap(), b"ordinary user data");
     fs::write(lab.root.join("local/file"), b"local source").unwrap();
     let (code, result) = lab.cli(&["handoff", "--shutdown-source"]);

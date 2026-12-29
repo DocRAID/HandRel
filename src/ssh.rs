@@ -197,7 +197,7 @@ unsafe fn session_error(
         format!(
             "{operation} failed (return {}, SSH {code}, SFTP {status:?}): {message}{}",
             result.unwrap_or(code),
-            if unsupported { "; server must support posix-rename@openssh.com; no fallback was attempted" } else { "" },
+            if unsupported { "; replacing an existing file requires posix-rename@openssh.com; update the SFTP server" } else { "" },
         ),
     )
 }
@@ -259,7 +259,7 @@ mod tests {
             super::session_error(&mut *guard, "posix-rename@openssh.com", Some(8), Some(0))
         };
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-        assert!(error.to_string().contains("no fallback"));
+        assert!(error.to_string().contains("replacing an existing file requires posix-rename@openssh.com"));
     }
 
     #[test]

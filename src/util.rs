@@ -239,11 +239,21 @@ impl RemoteSync {
                 }
             }
             crate::handoff::interrupted()?;
+            let publish_new = || sftp.rename(
+                Path::new(&temporary), Path::new(&remote), Some(ssh2::RenameFlags::empty()),
+            ).map_err(ssh_io);
             if expected_hash.is_some() && expected_target.is_none() {
-                sftp.rename(Path::new(&temporary), Path::new(&remote), Some(ssh2::RenameFlags::empty())).map_err(ssh_io)
-            } else {
-                crate::ssh::posix_rename(self.session.as_ref().unwrap(), &temporary, &remote)
+                return publish_new();
             }
+            let result = crate::ssh::posix_rename(self.session.as_ref().unwrap(), &temporary, &remote);
+            // A plain SFTP rename is safe only for a new name, never as delete-and-replace.
+            if expected_hash.is_none()
+                && matches!(&result, Err(error) if error.kind() == io::ErrorKind::Unsupported)
+                && matches!(sftp.lstat(Path::new(&remote)), Err(error) if error.code() == ssh2::ErrorCode::SFTP(2))
+            {
+                return publish_new();
+            }
+            result
         })();
         if result.is_err() {
             drop(dst);
@@ -748,12 +758,18 @@ fn detect_shutdown_platform(mut exec: impl FnMut(&str) -> io::Result<String>) ->
         },
         Err(error) => error.to_string(),
     };
-    let output = exec("powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"[Environment]::OSVersion.Platform\"")
-        .map_err(|windows_error| io::Error::new(io::ErrorKind::Unsupported, format!("cannot identify remote OS through SSH: {unix_error}; {windows_error}")))?;
-    if output.trim() == "Win32NT" {
-        Ok("windows")
-    } else {
-        Err(io::Error::new(io::ErrorKind::Unsupported, format!("unsupported remote OS: {unix_error}; PowerShell returned {output:?}")))
+    #[cfg(not(windows))]
+    return Err(io::Error::new(io::ErrorKind::Unsupported, format!("cannot identify remote Unix OS through SSH: {unix_error}")));
+
+    #[cfg(windows)]
+    {
+        let output = exec("powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"[Environment]::OSVersion.Platform\"")
+            .map_err(|windows_error| io::Error::new(io::ErrorKind::Unsupported, format!("cannot identify remote OS through SSH: {unix_error}; {windows_error}")))?;
+        if output.trim() == "Win32NT" {
+            Ok("windows")
+        } else {
+            Err(io::Error::new(io::ErrorKind::Unsupported, format!("unsupported remote OS: {unix_error}; PowerShell returned {output:?}")))
+        }
     }
 }
 
@@ -762,6 +778,7 @@ fn shutdown_command(os: &str) -> io::Result<&'static str> {
         "linux" => Ok("/usr/bin/systemctl --no-ask-password poweroff"),
         "macos" => Ok("/sbin/shutdown -h now"),
         // Encoded so the fixed native shutdown script survives either cmd.exe or PowerShell as the SSH shell.
+        #[cfg(windows)]
         "windows" => Ok(concat!(
             "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ",
             "JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAIAAmACAAKABbAEkATwAuAFAAYQB0AGgAXQA6ADoAQwBvAG0AYgBpAG4AZQAoAFsARQBuAHYAaQByAG8AbgBtAGUAbgB0AF0AOgA6AFMAeQBzAHQAZQBtAEQAaQByAGUAYwB0AG8AcgB5ACwAJwBzAGgAdQB0AGQAbwB3AG4ALgBlAHgAZQAnACkAKQAgAC8AcwAgAC8AdAAgADAAOwAgAGUAeABpAHQAIAAkAEwAQQBTAFQARQBYAEkAVABDAE8ARABFAA==",
@@ -834,6 +851,25 @@ mod tests {
         for (output, expected) in [("Linux\n", "linux"), ("Darwin\r\n", "macos")] {
             assert_eq!(super::detect_shutdown_platform(|_| Ok(output.into())).unwrap(), expected);
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn failed_uname_never_triggers_a_windows_command() {
+        for response in [Ok("MINGW64_NT-10.0\n".to_owned()), Err(std::io::Error::other("no uname"))] {
+            let mut response = Some(response);
+            let result = super::detect_shutdown_platform(|command| {
+                assert_eq!(command, "uname -s");
+                response.take().unwrap()
+            });
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+        }
+        assert_eq!(super::shutdown_command("windows").unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_windows_even_with_git_uname() {
         for git_uname in [false, true] {
             let mut calls = 0;
             let os = super::detect_shutdown_platform(|_| {

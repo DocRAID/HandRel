@@ -600,7 +600,19 @@ mod tests {
         fs::write(fixture.0.join("outside/file"), b"untouched").unwrap();
         let parent = open_directory(&fixture.0.join("ancestor/parent")).unwrap();
         assert!(fs::rename(fixture.0.join("ancestor"), fixture.0.join("moved")).is_err());
-        symlink_dir(fixture.0.join("outside"), fixture.0.join("link")).expect("Windows test runner must allow symlink creation");
+        match symlink_dir(fixture.0.join("outside"), fixture.0.join("link")) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                // A junction exercises the same reparse-point check without Developer Mode.
+                let status = std::process::Command::new("cmd.exe")
+                    .args(["/d", "/c", "mklink", "/J", "link", "outside"])
+                    .current_dir(&fixture.0)
+                    .status().unwrap();
+                assert!(status.success());
+            }
+            Err(error) => panic!("create directory symlink: {error}"),
+        }
+        assert_eq!(fs::read(fixture.0.join("link/file")).unwrap(), b"untouched");
         assert!(open_directory(&fixture.0.join("link")).is_err());
         stage_file(&fixture.0.join("ancestor/parent/stage"), b"new");
         publish_entry(&parent, OsStr::new("stage"), &parent, OsStr::new("file")).unwrap();
