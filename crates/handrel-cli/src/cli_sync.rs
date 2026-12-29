@@ -1,4 +1,4 @@
-use handrel::{Choice, Difference};
+use handrel_core::{Choice, Difference};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;

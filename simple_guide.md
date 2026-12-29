@@ -2,7 +2,8 @@
 
 실행 명령은 `handrel`입니다.
 
-`cargo install --path . --locked` 로 설치할 수 있습니다.
+저장소 루트에서 `cargo install --path crates/handrel-cli --locked` 로 설치할 수 있습니다.
+`handrel tui`로 대화형 화면을 열거나 아래 CLI 명령을 사용하세요. [대시보드 단축키](README.md#터미널-대시보드)
 
 
 Windows는 Rust MSVC, Visual Studio C++ 빌드 도구와 Windows SDK, Strawberry Perl이 필요합니다.

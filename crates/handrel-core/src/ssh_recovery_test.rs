@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 const TEST_NAME: &str =
     "remote_sync::ssh_recovery_test::interrupted_upload_replays_durable_queue";
 const CHILD_ENV: &str = "HANDREL_SSH_RECOVERY_CHILD";
-#[path = "../tests/support/process.rs"]
+#[path = "../../handrel-cli/tests/support/process.rs"]
 mod process;
 use process::OpenSsh;
 

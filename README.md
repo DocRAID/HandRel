@@ -4,7 +4,7 @@
 
 **딸깍 한번으로 서버, 저장장치 없이 공유 폴더처럼 사용하기 위한**
 
-P2P 형식의 파일 백업·복원 및 **작업 인계(Handoff)** 를 지원하는 원격 동기화 CLI 도구.
+P2P 형식의 파일 백업·복원 및 **작업 인계(Handoff)** 를 지원하는 원격 동기화 CLI·TUI 도구.
 
 [Quick start guide](simple_guide.md)
 
@@ -17,6 +17,23 @@ P2P 형식의 파일 백업·복원 및 **작업 인계(Handoff)** 를 지원하
 - 로컬 파일을 원격 PC 실시간 동기화
 - 로컬·원격 전체 비교 후 업로드 또는 다운로드
 - 실패한 전송 기록 및 재시작 후 재시도
+
+## 터미널 대시보드
+
+```sh
+handrel tui
+handrel --profile office tui
+handrel --config ./config.toml tui
+```
+
+기본 빌드는 CLI와 TUI를 `handrel` 실행 파일 하나에 포함합니다. 키 입력이 가능한 터미널(최소 64열 × 20행)에서 실행하세요.
+스크립트와 `--json` 출력에는 기존 CLI 명령을 사용하세요.
+
+- `Tab` / `Shift+Tab`: 대시보드, 프로필, 현재 세션의 작업 기록, 설정 보기. 프로필은 ↑↓로 골라 `Enter`로 전환합니다. 파일 수정 후 `F5`로 다시 읽습니다.
+- `H` 인계, `P` 가져오기, `W` 연결 대기 전환. `Y`로 실행하고 최초 인계 시 변경 목록을 확인한 뒤 다시 `Y`로 승인합니다. TUI는 PC 종료를 요청하지 않습니다.
+- `S` 실시간 감시, `A` 전체 비교 후 감시. 차이가 있으면 `1` 업로드, `2` 다운로드, `3` 건너뛰기 중 선택합니다. 이후 감시는 로컬 → 원격입니다.
+- `B` 백업, `R` 복원. 설정이 없어도 경로를 직접 입력할 수 있습니다. `Tab` 필드 이동, `Ctrl+U` 지우기, 백업 대상은 `Insert`/`Delete`로 추가·제거합니다. `Enter`로 경로를 검토하고 `Y`로 실행합니다.
+- `Esc` 대화창 닫기, `Ctrl+C` 실행 중인 작업 취소, 대시보드에서 `Q` 작업 취소 후 종료. 동시에 한 작업만 실행합니다.
 
 ## Setting-Guide
 
@@ -181,7 +198,11 @@ handrel sync --all
 ## 설치
 
 ```sh
-cargo install --path . --locked
+cargo install --path crates/handrel-cli --locked
+# 설치하지 않고 빌드만 할 경우 (결과: target/release/handrel 또는 handrel.exe)
+cargo build --release --locked
+# TUI 의존성이 없는 CLI 전용 빌드
+cargo build --release --locked -p handrel-cli --no-default-features
 ```
 
 Windows에서는 Rust MSVC, Visual Studio C++ 빌드 도구(Windows SDK 포함), [Strawberry Perl](https://strawberryperl.com/)이 필요합니다.

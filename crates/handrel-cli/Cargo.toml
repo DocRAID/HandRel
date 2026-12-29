@@ -1,0 +1,30 @@
+[package]
+name = "handrel-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "handrel"
+path = "src/main.rs"
+
+[features]
+default = ["tui"]
+tui = ["dep:handrel-tui"]
+
+[dependencies]
+handrel-core.workspace = true
+handrel-tui = { workspace = true, optional = true }
+chrono.workspace = true
+clap = { version = "4.5.41", features = ["derive"] }
+ctrlc = "3.4.7"
+log.workspace = true
+log4rs = "1.3.0"
+rpassword = "7.4.0"
+serde_json.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

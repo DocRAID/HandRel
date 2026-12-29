@@ -840,7 +840,13 @@ fn listener(
         if !path.exists() {
             std::fs::create_dir_all(path)?;
         }
-        path.canonicalize()?
+        // Keep Windows events in the same namespace as the initial comparison
+        // and the configured source; canonicalize adds a verbatim prefix.
+        #[cfg(windows)]
+        let path = validate_local_path(path)?;
+        #[cfg(not(windows))]
+        let path = path.canonicalize()?;
+        path
     };
     // Missing roots are observed through their existing ancestor, never pre-created.
     let mut watch_path = root.clone();

@@ -676,10 +676,32 @@ pub(crate) fn normalize_abs(path: &Path) -> io::Result<PathBuf> {
     Ok(out)
 }
 
+// Windows watcher events and persisted actions may use canonical (verbatim) paths.
+// Compare only the volume prefixes specially; never canonicalize a deleted file or
+// follow symlinks to make an outside path appear to be inside the configured root.
+#[cfg(windows)]
+fn watcher_relative<'a>(local: &'a Path, root: &Path) -> Option<&'a Path> {
+    use std::path::Prefix::{Disk, UNC, VerbatimDisk, VerbatimUNC};
+    let mut path = local.components();
+    let mut base = root.components();
+    let (Some(Component::Prefix(a)), Some(Component::Prefix(b))) = (path.next(), base.next()) else {
+        return None;
+    };
+    match (a.kind(), b.kind()) {
+        (VerbatimDisk(x), Disk(y)) | (Disk(x), VerbatimDisk(y)) if x == y => {}
+        (VerbatimUNC(s, x), UNC(t, y)) | (UNC(s, x), VerbatimUNC(t, y)) if (s, x) == (t, y) => {}
+        _ => return None,
+    }
+    path.as_path().strip_prefix(base.as_path()).ok()
+}
+
 fn map_local_to_remote(local: &Path, source_root: &Path, remote_root: &str) -> io::Result<String> {
     let local = normalize_abs(local)?;
     let root = normalize_abs(source_root)?;
-    let rel = local.strip_prefix(&root).map_err(|_| {
+    let rel = local.strip_prefix(&root).ok();
+    #[cfg(windows)]
+    let rel = rel.or_else(|| watcher_relative(&local, &root));
+    let rel = rel.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("path {:?} is not under {:?}", local, root),
@@ -826,6 +848,25 @@ mod tests {
         let remote =
             map_local_to_remote(Path::new("TEMP/gone.txt"), Path::new("."), "/backup").unwrap();
         assert_eq!(remote, "/backup/TEMP/gone.txt");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn queued_watcher_paths_match_only_the_configured_windows_volume_and_tree() {
+        let root = Path::new(r"C:\Work");
+        assert_eq!(
+            map_local_to_remote(Path::new(r"\\?\C:\Work\deleted.txt"), root, "/backup").unwrap(),
+            "/backup/deleted.txt",
+        );
+        for outside in [r"\\?\D:\Work\other", r"\\?\C:\Work2\other", r"\\?\C:\Work\..\other"] {
+            assert!(map_local_to_remote(Path::new(outside), root, "/backup").is_err());
+        }
+        let share = Path::new(r"\\server\share\Work");
+        assert_eq!(
+            map_local_to_remote(Path::new(r"\\?\UNC\server\share\Work\file"), share, "/backup").unwrap(),
+            "/backup/file",
+        );
+        assert!(map_local_to_remote(Path::new(r"\\?\UNC\server\other\Work\file"), share, "/backup").is_err());
     }
 
     #[test]

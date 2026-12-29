@@ -1,7 +1,7 @@
 mod cli_logging;
 mod cli_sync;
 
-use handrel::{
+use handrel_core::{
     config_path, credentials, diagnostic, error_code, get_config, list_profiles, load_profile,
     perform_backup, perform_restore, profile_path, remote_sync, run_transfer, BackupConfig,
     Direction, Event, Job, TransferOptions, TransferReport, TransferState,
@@ -36,6 +36,9 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// 터미널 대시보드에서 작업을 관리합니다.
+    #[cfg(feature = "tui")]
+    Tui,
     /// 설정 파일 위치를 확인합니다.
     Config {
         #[command(subcommand)]
@@ -178,6 +181,15 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> io::Result<u8> {
     let cli = Cli::parse();
+    #[cfg(feature = "tui")]
+    if matches!(cli.command, Commands::Tui) {
+        if cli.json {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "--json cannot be combined with tui"));
+        }
+        // The TUI owns the terminal and handles Ctrl+C in raw mode.
+        handrel_tui::run(cli.config, cli.profile)?;
+        return Ok(0);
+    }
     let path = || match cli.profile.as_deref() {
         Some(name) => profile_path(name),
         None => config_path(cli.config.as_deref()),
@@ -222,6 +234,8 @@ fn run() -> io::Result<u8> {
     }
     let is_pull = matches!(&cli.command, Commands::Pull { .. });
     match cli.command {
+        #[cfg(feature = "tui")]
+        Commands::Tui => unreachable!("TUI starts before terminal logging"),
         Commands::Config { command: ConfigCommand::Path } => println!("{}", path()?.display()),
         Commands::Config { command: ConfigCommand::Profiles } => {
             for profile in list_profiles()? { println!("{profile}"); }

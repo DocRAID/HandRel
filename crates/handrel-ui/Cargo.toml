@@ -1,0 +1,8 @@
+[package]
+name = "handrel-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+handrel-core.workspace = true

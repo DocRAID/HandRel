@@ -560,7 +560,7 @@ mod tests {
 
     #[test]
     fn repo_config_sample_parses() {
-        let raw = include_str!("../config.toml.sample");
+        let raw = include_str!("../../../config.toml.sample");
         let cfg: super::Config = toml::from_str(raw).expect("valid config.toml.sample");
         assert_eq!(cfg.source.pending_delete_delay().unwrap(), Duration::ZERO);
         assert!(!cfg.source.reflect_delete);
@@ -751,7 +751,7 @@ mod tests {
 
     #[test]
     fn shared_sample_parses() {
-        let config: super::Config = toml::from_str(include_str!("../config.toml.sample")).unwrap();
+        let config: super::Config = toml::from_str(include_str!("../../../config.toml.sample")).unwrap();
         assert_eq!(config.handoff.conflict_policy, "abort");
     }
 

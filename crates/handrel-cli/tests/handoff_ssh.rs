@@ -6,7 +6,7 @@ use support::Lab;
 #[test]
 #[ignore = "requires local OpenSSH; tests the core without terminal I/O"]
 fn core_cancellation_during_upload_preserves_destination_and_allows_resume() {
-    use handrel::{run_transfer, Direction, Event, Job, TransferOptions, TransferState};
+    use handrel_core::{run_transfer, Direction, Event, Job, TransferOptions, TransferState};
     use std::sync::{Arc, Mutex};
     let lab = Lab::new();
     let config = lab.root.join("config.toml");
