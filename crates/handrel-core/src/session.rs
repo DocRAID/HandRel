@@ -118,7 +118,8 @@ mod tests {
     #[test]
     fn reopen_ignores_incomplete_staging_and_retains_the_published_baseline() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("handrel-direct-journal-{}-{nonce}", std::process::id()));
+        let temp = std::env::temp_dir().canonicalize().expect("resolve temporary directory");
+        let root = temp.join(format!("handrel-direct-journal-{}-{nonce}", std::process::id()));
         let key = digest(&"journal test").unwrap();
         let (store, mut record) = Store::open(&root, &key).unwrap();
         record.baseline = Some(Snapshot::from([("x".into(), file("verified"))]));
