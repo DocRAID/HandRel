@@ -8,6 +8,7 @@ use crossterm::{
 };
 use handrel_ui::{
     Action, Answer, Choice, Direction, Outcome, Profile, Prompt, Question, Running, Summary,
+    TrashAction, TrashReport, TrashSide,
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::collections::VecDeque;
@@ -46,7 +47,7 @@ pub fn run(config: Option<PathBuf>, profile: Option<String>) -> io::Result<()> {
         if app.quit && app.active.is_none() {
             break;
         }
-        let area = terminal.draw(|frame| view::draw(frame, &app))?.area;
+        let area = terminal.draw(|frame| view::draw(frame, &mut app))?.area;
         let timeout = if app.active.is_some() {
             Duration::from_millis(100)
         } else {
@@ -79,12 +80,14 @@ enum Page {
     Profiles,
     Activity,
     Settings,
+    Trash,
 }
-const PAGES: [Page; 4] = [
+const PAGES: [Page; 5] = [
     Page::Dashboard,
     Page::Profiles,
     Page::Activity,
     Page::Settings,
+    Page::Trash,
 ];
 
 struct Active {
@@ -98,18 +101,42 @@ struct Record {
     time: String,
     label: &'static str,
     profile: String,
-    result: Outcome,
+    state: Status,
+    detail: String,
+}
+
+enum Status {
+    Done,
+    Warning,
+    Failed,
+    Cancelled,
 }
 
 enum Dialog {
-    Confirm(Action),
+    Confirm(Action, Vec<String>),
     Paths {
         restore: bool,
         fields: Vec<String>,
         focus: usize,
     },
-    Decide(Prompt),
-    Details(String),
+    Decide(Prompt, std::sync::Arc<Vec<String>>),
+    Details(Vec<String>),
+}
+
+impl Dialog {
+    fn details(message: &str) -> Self {
+        Self::Details(message.lines().map(str::to_owned).collect())
+    }
+}
+
+fn permanent(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Trash {
+            action: TrashAction::Delete(_) | TrashAction::CleanApproved(_),
+            ..
+        }
+    )
 }
 
 struct App {
@@ -122,7 +149,9 @@ struct App {
     selected: usize,
     wait: bool,
     dialog: Option<Dialog>,
-    scroll: usize,
+    scroll: view::Scroll,
+    trash_side: TrashSide,
+    trash: Option<Box<TrashReport>>,
     active: Option<Active>,
     history: VecDeque<Record>,
     notice: Option<String>,
@@ -142,7 +171,9 @@ impl App {
             selected: 0,
             wait: false,
             dialog: None,
-            scroll: 0,
+            scroll: view::Scroll::default(),
+            trash_side: TrashSide::Remote,
+            trash: None,
             active: None,
             history: VecDeque::new(),
             notice: None,
@@ -153,6 +184,7 @@ impl App {
     }
 
     fn reload(&mut self) {
+        self.trash = None;
         let custom = self
             .profiles
             .iter()
@@ -188,33 +220,90 @@ impl App {
         };
         if !active.stopping && self.dialog.is_none() {
             if let Some(prompt) = active.task.prompt() {
-                self.dialog = Some(Dialog::Decide(prompt));
-                self.scroll = 0;
+                self.dialog = Some(Dialog::Decide(prompt, active.task.progress().warnings));
+                self.scroll.reset();
                 self.notice = None;
             }
         }
         let Some(result) = active.task.poll() else {
             return;
         };
+        let active = self.active.take().unwrap();
+        let warnings = active.task.progress().warnings;
         self.dialog = None;
-        self.scroll = 0;
+        self.scroll.reset();
         self.notice = None;
+        let (mut state, mut detail) = match result {
+            Outcome::Completed(message) => (Status::Done, message),
+            Outcome::Cancelled => (Status::Cancelled, "Cancelled".into()),
+            Outcome::Failed(message) => (Status::Failed, message),
+            Outcome::Trash { mut report, preview } => {
+                let count = report.affected.len();
+                let message = format!(
+                    "{:?} · {} {} · {} in trash",
+                    self.trash_side,
+                    count,
+                    if preview { "planned" } else { "affected" },
+                    report.items.len()
+                );
+                if self.page == Page::Trash {
+                    self.selected = self.selected.min(report.items.len().saturating_sub(1));
+                    self.notice = Some(message.clone());
+                    if preview && !active.stopping {
+                        if count == 0 {
+                            self.notice = Some("No items selected by the current policy".into());
+                        } else {
+                            let ids = std::mem::take(&mut report.affected);
+                            match view::cleanup_lines(&report, &ids) {
+                                Some(lines) => {
+                                    self.dialog = Some(Dialog::Confirm(
+                                        Action::Trash {
+                                            side: self.trash_side,
+                                            action: TrashAction::CleanApproved(ids),
+                                        },
+                                        lines,
+                                    ));
+                                    self.notice = None;
+                                }
+                                None => {
+                                    self.notice = Some("Incomplete preview · F5 to reload".into());
+                                }
+                            }
+                        }
+                    }
+                }
+                self.trash = Some(report);
+                (Status::Done, message)
+            }
+        };
+        if !warnings.is_empty() {
+            if matches!(state, Status::Done) {
+                state = Status::Warning;
+            }
+            for warning in warnings.iter() {
+                detail.push_str("\nWarning: ");
+                detail.push_str(warning);
+            }
+        }
+        if matches!(state, Status::Failed) {
+            self.dialog = Some(Dialog::details(&detail));
+        } else if let Some(warning) = warnings.last() {
+            self.notice = Some(format!("Warning: {warning} · Activity for details"));
+        }
         self.history.push_front(Record {
             time: Local::now().format("%H:%M:%S").to_string(),
             label: active.label,
             profile: self.profile.label().to_owned(),
-            result,
+            state,
+            detail,
         });
         self.history.truncate(100);
-        self.active = None;
-        if let Outcome::Failed(message) = &self.history[0].result {
-            self.dialog = Some(Dialog::Details(message.clone()));
-        }
     }
 
     fn start(&mut self, action: Action) {
         let label = action.label();
-        match Running::start(self.profile.clone(), action) {
+        let trash = matches!(action, Action::Trash { .. });
+        match Running::start(self.profile.clone(), action, &self.summary) {
             Ok(task) => {
                 self.active = Some(Active {
                     task,
@@ -222,7 +311,10 @@ impl App {
                     since: Instant::now(),
                     stopping: false,
                 });
-                self.page = Page::Dashboard;
+                self.trash = None;
+                if !trash {
+                    self.page = Page::Dashboard;
+                }
                 self.notice = None;
             }
             Err(err) => self.notice = Some(err.to_string()),
@@ -274,23 +366,27 @@ impl App {
                 };
                 self.page = PAGES[(self.page as usize + delta) % PAGES.len()];
                 self.selected = 0;
-                if self.page == Page::Profiles {
-                    self.reload();
+                if self.active.is_none() {
+                    match self.page {
+                        Page::Profiles => self.reload(),
+                        Page::Trash if self.trash.is_none() => self.load_trash(),
+                        _ => {}
+                    }
                 }
             }
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => {
-                let len = if self.page == Page::Profiles {
-                    self.profiles.len()
-                } else {
-                    self.history.len()
+                let len = match self.page {
+                    Page::Profiles => self.profiles.len(),
+                    Page::Trash => self.trash.as_ref().map_or(0, |r| r.items.len()),
+                    _ => self.history.len(),
                 };
                 self.selected = (self.selected + 1).min(len.saturating_sub(1));
             }
             KeyCode::Enter if self.page == Page::Activity && self.active.is_none() => {
                 if let Some(record) = self.history.get(self.selected) {
-                    self.scroll = 0;
-                    self.dialog = Some(Dialog::Details(record.detail().into()));
+                    self.scroll.reset();
+                    self.dialog = Some(Dialog::details(&record.detail));
                 }
             }
             _ if self.active.is_some() => {
@@ -303,12 +399,14 @@ impl App {
                         self.path = path;
                         self.profile = next.clone();
                         self.wait = false;
+                        self.trash_side = TrashSide::Remote;
                         self.reload();
                         self.page = Page::Dashboard;
                     }
                     Err(err) => self.notice = Some(err.to_string()),
                 }
             }
+            _ if self.page == Page::Trash => self.trash_key(key),
             KeyCode::F(5) => self.reload(),
             KeyCode::Char('w') if matches!(self.page, Page::Dashboard | Page::Settings) => {
                 self.wait = !self.wait
@@ -318,8 +416,84 @@ impl App {
         }
     }
 
+    fn load_trash(&mut self) {
+        self.selected = 0;
+        self.trash = None;
+        if let Some(error) = &self.config_error {
+            self.scroll.reset();
+            self.dialog = Some(Dialog::details(error));
+        } else {
+            self.start(Action::Trash {
+                side: self.trash_side,
+                action: TrashAction::List,
+            });
+        }
+    }
+
+    fn trash_key(&mut self, key: KeyEvent) {
+        use KeyCode::*;
+        self.scroll.reset();
+        if key.code == F(5) {
+            self.reload();
+            self.load_trash();
+            return;
+        }
+        if key.code == Char('t') && key.kind == KeyEventKind::Press {
+            self.trash_side = match self.trash_side {
+                TrashSide::Remote => TrashSide::Local,
+                TrashSide::Local => TrashSide::Remote,
+            };
+            self.load_trash();
+            return;
+        }
+        let Some(report) = &self.trash else {
+            self.notice = Some("F5 to load trash".into());
+            return;
+        };
+        match key.code {
+            Home => self.selected = 0,
+            End => self.selected = report.items.len().saturating_sub(1),
+            PageUp => self.selected = self.selected.saturating_sub(10),
+            PageDown => self.selected = (self.selected + 10).min(report.items.len().saturating_sub(1)),
+            Char('s') => {
+                self.dialog = Some(Dialog::Details(view::trash_status(
+                    self.trash_side,
+                    &self.summary,
+                    report,
+                )));
+            }
+            Char('p') if key.kind == KeyEventKind::Press => {
+                self.start(Action::Trash {
+                    side: self.trash_side,
+                    action: TrashAction::Clean { dry_run: true },
+                });
+            }
+            Enter | Char('r' | 'd') if key.kind == KeyEventKind::Press => {
+                let Some(item) = report.items.get(self.selected) else {
+                    self.notice = Some("No item selected".into());
+                    return;
+                };
+                let lines = view::item_details(item);
+                if key.code == Enter {
+                    self.dialog = Some(Dialog::Details(lines));
+                } else {
+                    let action = if key.code == Char('r') {
+                        TrashAction::Restore(item.id.clone())
+                    } else {
+                        TrashAction::Delete(item.id.clone())
+                    };
+                    self.dialog = Some(Dialog::Confirm(
+                        Action::Trash { side: self.trash_side, action },
+                        lines,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn dashboard_key(&mut self, key: char) {
-        self.scroll = 0;
+        self.scroll.reset();
         let action = match key {
             'h' | 'p' => Action::Transfer {
                 direction: if key == 'h' {
@@ -360,9 +534,9 @@ impl App {
             _ => return,
         };
         if let Some(error) = &self.config_error {
-            self.dialog = Some(Dialog::Details(error.clone()));
+            self.dialog = Some(Dialog::details(error));
         } else {
-            self.dialog = Some(Dialog::Confirm(action));
+            self.dialog = Some(Dialog::Confirm(action, Vec::new()));
         }
     }
 
@@ -374,7 +548,7 @@ impl App {
             return;
         }
         let dialog = self.dialog.take().unwrap();
-        let limit;
+        let pressed = key.kind == KeyEventKind::Press && KeyModifiers::SHIFT.contains(key.modifiers);
         match dialog {
             Dialog::Paths {
                 restore,
@@ -411,13 +585,15 @@ impl App {
                                 destination: paths.next().unwrap(),
                             }
                         } else {
+                            let targets = paths.collect::<Vec<_>>();
                             Action::Backup {
+                                retention: self.summary.backup_policy(&source, &targets),
                                 source,
-                                targets: paths.collect(),
+                                targets,
                                 threads: self.summary.threads,
                             }
                         };
-                        self.dialog = Some(Dialog::Confirm(action));
+                        self.dialog = Some(Dialog::Confirm(action, Vec::new()));
                         return;
                     }
                     _ => {}
@@ -429,69 +605,53 @@ impl App {
                 });
                 return;
             }
-            Dialog::Confirm(action) => {
-                if key.code == Char('y') && key.kind == KeyEventKind::Press {
-                    self.start(action);
-                    return;
+            Dialog::Confirm(action, details) => {
+                let irreversible = permanent(&action);
+                if pressed && key.code == Char(if irreversible { 'x' } else { 'y' }) {
+                    if !self.scroll.at_end() {
+                        self.notice = Some("Review to the end first · PgDn / End".into());
+                    } else {
+                        self.start(action);
+                        return;
+                    }
                 }
-                limit = u16::MAX as usize;
-                self.dialog = Some(Dialog::Confirm(action));
+                self.dialog = Some(Dialog::Confirm(action, details));
             }
-            Dialog::Decide(prompt) => {
+            Dialog::Decide(prompt, warnings) => {
                 let answer = match &prompt.question {
-                    Question::Approve { changes, .. } => {
-                        limit = changes.len().saturating_sub(1);
-                        (key.code == Char('y') && key.kind == KeyEventKind::Press)
-                            .then_some(Answer::Approve)
+                    Question::Approve { .. } => {
+                        (pressed && key.code == Char('y')).then_some(Answer::Approve)
                     }
-                    Question::Sync { differences } => {
-                        limit = differences.len().saturating_sub(1);
-                        match key.code {
-                            Char('1') => Some(Answer::Sync(Choice::Source)),
-                            Char('2') => Some(Answer::Sync(Choice::Target)),
-                            Char('3') => Some(Answer::Sync(Choice::Skip)),
-                            _ => None,
-                        }
-                    }
+                    Question::Sync { .. } if pressed => match key.code {
+                        Char('1') => Some(Answer::Sync(Choice::Source)),
+                        Char('2') => Some(Answer::Sync(Choice::Target)),
+                        Char('3') => Some(Answer::Sync(Choice::Skip)),
+                        _ => None,
+                    },
+                    _ => None,
                 };
                 if let Some(answer) = answer {
-                    if let Err(err) = prompt.answer(answer) {
-                        self.notice = Some(err.to_string());
+                    if self.scroll.at_end() {
+                        if let Err(err) = prompt.answer(answer) {
+                            self.notice = Some(err.to_string());
+                        }
+                        return;
                     }
-                    return;
+                    self.notice = Some("Review to the end first · PgDn / End".into());
                 }
                 if key.code == Char('c') {
                     self.cancel();
                     return;
                 }
-                self.dialog = Some(Dialog::Decide(prompt));
+                self.dialog = Some(Dialog::Decide(prompt, warnings));
             }
             Dialog::Details(message) => {
                 if matches!(key.code, Enter | Char('q')) {
                     return;
                 }
-                limit = message.chars().count();
                 self.dialog = Some(Dialog::Details(message));
             }
         }
-        self.scroll = match key.code {
-            Up => self.scroll.saturating_sub(1),
-            Down => self.scroll + 1,
-            PageUp => self.scroll.saturating_sub(5),
-            PageDown => self.scroll + 5,
-            Home => 0,
-            End => limit,
-            _ => self.scroll,
-        }
-        .min(limit);
-    }
-}
-
-impl Record {
-    fn detail(&self) -> &str {
-        match &self.result {
-            Outcome::Completed(message) | Outcome::Failed(message) => message,
-            Outcome::Cancelled => "Cancelled",
-        }
+        self.scroll.key(key.code);
     }
 }

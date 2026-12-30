@@ -1,6 +1,6 @@
 use crate::configure::{Config, DeletePolicy};
 use crate::session::{Record, Store, Transfer};
-use crate::util::{normalize_abs, PathState, RemoteSync};
+use crate::util::{PathState, RemoteSync};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,7 +14,9 @@ use unicode_normalization::UnicodeNormalization;
 pub(crate) type Snapshot = BTreeMap<String, PathState>;
 
 pub fn digest(value: &impl Serialize) -> io::Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value).map_err(io::Error::other)?)))
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, value).map_err(io::Error::other)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 pub fn is_digest(value: &str) -> bool {
@@ -46,8 +48,11 @@ fn retryable(error: &io::Error) -> bool {
                 .is_some_and(|error| matches!(error, crate::storage::PublishError::PublishedDurabilityUnknown(_))))
 }
 
-fn validate_path(path: &str) -> io::Result<()> {
+pub(crate) fn validate_path(path: &str) -> io::Result<()> {
     if path.is_empty() { return Ok(()); } // The empty key represents the configured working directory itself.
+    if crate::retention::reserved(Path::new(path)) {
+        return Err(failure(2, "reserved retention path in transfer manifest"));
+    }
     for name in path.split('/') {
         let stem = name.split('.').next().unwrap_or_default().to_ascii_uppercase();
         if name.is_empty() || matches!(name, "." | "..") || name.contains(['\\', '\0', ':'])
@@ -65,8 +70,12 @@ fn validate_path(path: &str) -> io::Result<()> {
 }
 
 pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> io::Result<()> {
+    validate_snapshots(snapshot, None)
+}
+
+fn validate_snapshots(snapshot: &Snapshot, other: Option<&Snapshot>) -> io::Result<()> {
     let mut names = BTreeMap::new();
-    for (path, state) in snapshot {
+    for (path, state) in snapshot.iter().chain(other.into_iter().flatten()) {
         validate_path(path)?;
         if let PathState::File(hash) = state {
             if !is_digest(hash) { return Err(failure(2, "invalid saved file SHA-256")); }
@@ -78,7 +87,8 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> io::Result<()> {
             if names.insert(folded, prefix).is_some_and(|previous| previous != prefix) {
                 return Err(failure(3, format!("case/Unicode filename collision: {path}")));
             }
-            if prefix != path && snapshot.get(prefix).is_some_and(|state| *state != PathState::Directory) {
+            if prefix != path && (snapshot.get(prefix).is_some_and(|state| *state != PathState::Directory)
+                || other.and_then(|tree| tree.get(prefix)).is_some_and(|state| *state != PathState::Directory)) {
                 return Err(failure(2, "file used as a manifest parent"));
             }
         }
@@ -97,7 +107,9 @@ pub struct Operation {
 impl Operation {
     pub fn validate(&self) -> io::Result<()> {
         validate_path(&self.path)?;
-        if self.old == self.new || (self.path.is_empty() && self.new != Some(PathState::Directory)) {
+        if self.old == self.new || (self.path.is_empty() && self.new != Some(PathState::Directory))
+            || matches!((&self.old, &self.new), (Some(old), Some(new)) if std::mem::discriminant(old) != std::mem::discriminant(new))
+        {
             return Err(failure(2, "invalid saved transfer operation"));
         }
         for state in self.old.iter().chain(self.new.iter()) {
@@ -116,7 +128,8 @@ impl Operation {
 fn plan_changes(baseline: Option<&Snapshot>, source: &Snapshot, target: &Snapshot, policy: DeletePolicy) -> (Vec<Operation>, Vec<String>) {
     let mut operations = Vec::new();
     let mut conflicts = Vec::new();
-    let paths: BTreeSet<_> = source.keys().chain(target.keys()).chain(baseline.into_iter().flat_map(|old| old.keys())).collect();
+    // Baseline-only names have disappeared on both sides; they need no work.
+    let paths: BTreeSet<_> = source.keys().chain(target.keys()).collect();
     for path in paths {
         let new = source.get(path);
         let old = target.get(path);
@@ -138,10 +151,17 @@ fn plan_changes(baseline: Option<&Snapshot>, source: &Snapshot, target: &Snapsho
         }
         operations.push(Operation { path: path.clone(), old: old.cloned(), new: new.cloned() });
     }
-    for operation in &operations {
-        if operation.new.is_none() && operation.old == Some(PathState::Directory) {
+    let deleting_directory = |op: &Operation| op.new.is_none() && op.old == Some(PathState::Directory);
+    if operations.iter().any(deleting_directory) {
+        // One ordered index of surviving paths instead of a full manifest
+        // and operation-list scan for every directory to be removed.
+        let mut survivors: BTreeSet<_> = target.keys().map(String::as_str).collect();
+        for op in &operations {
+            if op.new.is_none() { survivors.remove(op.path.as_str()); }
+        }
+        for operation in operations.iter().filter(|op| deleting_directory(op)) {
             let prefix = format!("{}/", operation.path);
-            if target.keys().any(|child| child.starts_with(&prefix) && !operations.iter().any(|operation| &operation.path == child && operation.new.is_none())) {
+            if survivors.range::<&str, _>(prefix.as_str()..).next().is_some_and(|child| child.starts_with(&prefix)) {
                 conflicts.push(format!("{}: untracked or preserved children prevent directory deletion", operation.path));
             }
         }
@@ -163,12 +183,8 @@ struct Scope {
 
 impl Scope {
     fn new(config: &Config) -> io::Result<Self> {
-        let root = normalize_abs(Path::new(config.source.working_dir.as_deref().unwrap_or(".")))?;
-        let mut roots = config.source.path_list.as_ref().filter(|paths| !paths.is_empty()).map_or_else(
-            || Ok(vec![root.clone()]),
-            |paths| paths.iter().map(|path| normalize_abs(&root.join(path))).collect::<io::Result<Vec<_>>>())?;
-        roots.sort();
-        roots.dedup();
+        let root = config.work_root()?;
+        let roots = config.sync_roots()?;
         let mut builder = GlobSetBuilder::new();
         for pattern in &config.handoff.exclude {
             builder.add(GlobBuilder::new(pattern).literal_separator(true).build().map_err(|error| failure(2, error.to_string()))?);
@@ -189,6 +205,7 @@ impl Scope {
     }
 
     fn excluded(&self, path: &Path) -> io::Result<bool> {
+        if crate::retention::reserved(path) || crate::sync_queue::is_internal_path(path) { return Ok(true); }
         let relative = self.relative(path)?;
         for ancestor in Path::new(&relative).ancestors() {
             let name = ancestor.to_str().ok_or_else(|| failure(2, "non-UTF8 transfer name"))?;
@@ -198,28 +215,56 @@ impl Scope {
         Ok(false)
     }
 
-    fn snapshots(&self, config: &Config, remote: &RemoteSync, pull: bool, active: Option<&Transfer>) -> io::Result<(Snapshot, Snapshot)> {
+    fn require_roots(&self, source: &Snapshot) -> io::Result<()> {
+        for root in &self.roots {
+            if source.get(&self.relative(root)?) != Some(&PathState::Directory) {
+                return Err(failure(3, format!("sending root is missing, excluded, or not a directory: {}; no deletions authorized", root.display())));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_local_roots(&self) -> io::Result<()> {
+        for root in &self.roots {
+            crate::storage::open_directory(root).map_err(|error| failure(3,
+                format!("cannot access sending root {}: {error}; no deletions authorized", root.display())))?;
+        }
+        Ok(())
+    }
+
+    fn snapshots(&self, config: &Config, remote: &RemoteSync, pull: bool) -> io::Result<(Snapshot, Snapshot)> {
         remote.job().check()?;
-        let convert = |entries: BTreeMap<PathBuf, PathState>| entries.into_iter().map(|(path, state)| self.relative(&path).map(|path| (path, state))).collect::<io::Result<Snapshot>>();
-        let mut staging = BTreeSet::new();
-        if let Some(active) = active {
-            for operation in &active.operations {
-                if matches!(operation.new, Some(PathState::File(_))) {
-                    let path = self.root.join(&operation.path);
-                    let token = digest(&(&active.staging_id, operation))?;
-                    staging.insert(path.parent().ok_or_else(|| failure(2, "staging file has no parent"))?.join(format!(".handrel-transfer-{token}.tmp")));
+        if pull && self.roots.len() > 1 {
+            // Probe all remote sending roots before hashing even the first
+            // subtree. The scan below still checks for races after this probe.
+            let sftp = remote.sftp()?;
+            for root in &self.roots {
+                remote.job().check()?;
+                let path = remote.remote_path(root)?;
+                crate::util::validate_remote_parents(sftp, &path)?;
+                match sftp.lstat(Path::new(&path)) {
+                    Ok(stat) if stat.is_dir() => continue,
+                    Err(error) if error.code() != ssh2::ErrorCode::SFTP(2) => return Err(crate::util::ssh_io(error)),
+                    _ => return Err(failure(3, format!("remote sending root is missing or not a directory: {path}; no deletions authorized"))),
                 }
             }
         }
-        let excluded = |path: &Path| if staging.contains(path) { Ok(true) } else { self.excluded(path) };
-        let local = convert(crate::full_sync::local_snapshot_filtered(&self.roots, config.source.reflect_temporary_file, remote.job(), excluded)?)?;
-        let target = convert(remote.snapshot_filtered(&self.roots, excluded)?)?;
-        validate_snapshot(&local)?;
-        validate_snapshot(&target)?;
-        let mut union = local.clone();
-        for (path, state) in &target { union.entry(path.clone()).or_insert_with(|| state.clone()); }
-        validate_snapshot(&union)?;
-        Ok(if pull { (target, local) } else { (local, target) })
+        let scan = |local: bool| -> io::Result<Snapshot> {
+            let excluded = |path: &Path| self.excluded(path);
+            let entries = if local {
+                crate::full_sync::local_snapshot_filtered(&self.roots, config.source.reflect_temporary_file, remote.job(), excluded)?
+            } else {
+                remote.snapshot_filtered(&self.roots, excluded)?
+            };
+            entries.into_iter().map(|(path, state)| self.relative(&path).map(|path| (path, state))).collect()
+        };
+        // In either direction fail on *any* absent sending root, even on a
+        // resume, before reading/hashing the receiver or touching retention.
+        let source = scan(!pull)?;
+        self.require_roots(&source)?;
+        let target = scan(pull)?;
+        validate_snapshots(&source, Some(&target))?;
+        Ok((source, target))
     }
 }
 
@@ -258,10 +303,116 @@ pub struct TransferReport {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct SessionStatus {
+    pub active: bool,
+    pub direction: Option<Direction>,
+    pub completed: usize,
+    pub total: usize,
+    pub pending: bool,
+    pub next_path: Option<String>,
+    pub baseline_entries: Option<usize>,
+    pub shutdown_requested: bool,
+    pub shutdown: Option<String>,
+    pub operations: Vec<Operation>,
+    pub approval_digest: Option<String>,
+}
+
+fn approval_digest(scope: &str, active: &Transfer) -> io::Result<String> {
+    digest(&(scope, active.pull, &active.source, &active.original_target))
+}
+
+fn status(record: Record) -> io::Result<SessionStatus> {
+    let mut status = SessionStatus {
+        baseline_entries: record.baseline.as_ref().map(Snapshot::len),
+        shutdown: record.shutdown,
+        ..SessionStatus::default()
+    };
+    if let Some(active) = record.active {
+        if active.approval_required { status.approval_digest = Some(approval_digest(&record.scope, &active)?); }
+        status.active = true;
+        status.direction = Some(if active.pull { Direction::Pull } else { Direction::Handoff });
+        status.completed = active.cursor;
+        status.total = active.operations.len();
+        status.pending = active.pending;
+        status.next_path = active.operations.get(active.cursor).map(|op| op.path.clone());
+        status.shutdown_requested = active.shutdown_requested;
+        status.operations = active.operations;
+    }
+    Ok(status)
+}
+
+fn session_config(path: &Path) -> io::Result<(Config, Scope)> {
+    let config = crate::configure::get_transfer_config(path).map_err(|error| failure(2, error.to_string()))?;
+    let scope = Scope::new(&config).map_err(|error| failure(2, error.to_string()))?;
+    Ok((config, scope))
+}
+
+/// Inspect local state without opening an SSH connection or creating a journal.
+pub fn session_status(config_path: &Path) -> io::Result<SessionStatus> {
+    let (config, scope) = session_config(config_path)?;
+    status(Store::inspect(&config.handoff.state_dir, &scope.key)?)
+}
+
+/// Forget authorization to continue. Published files, the last verified
+/// baseline, and the durable shutdown fence are not rolled back or adopted.
+pub fn session_abort(config_path: &Path) -> io::Result<SessionStatus> {
+    let (config, scope) = session_config(config_path)?;
+    let (mut store, mut record) = Store::open(&config.handoff.state_dir, &scope.key)?;
+    if record.active.take().is_none() { return Err(failure(3, "no interrupted transfer to abort")); }
+    store.save(&record)?;
+    status(record)
+}
+
+fn new_staging_id(scope: &str) -> io::Result<String> {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
+    digest(&(scope, std::process::id(), nonce))
+}
+
+fn replan(mut record: Record, source: Snapshot, target: Snapshot, policy: DeletePolicy) -> io::Result<Record> {
+    let mut previous = record.active.take().ok_or_else(|| failure(3, "no interrupted transfer to replan"))?;
+    // Require exact agreement even on paths the new source no longer mentions.
+    // A pending publication can explain only its own before/after state.
+    previous.reconcile(&target)?;
+    let effective = record.baseline.as_ref().map(|baseline| previous.planning_baseline(baseline));
+    let (operations, conflicts) = plan_changes(effective.as_ref(), &source, &target, policy);
+    if !conflicts.is_empty() { return Err(failure(3, conflicts.join("\n"))); }
+    let mut published = previous.published;
+    if record.baseline.is_some() {
+        published.extend(previous.operations.into_iter().take(previous.cursor).map(|op| op.path));
+    }
+    record.active = Some(Transfer {
+        pull: previous.pull, source, original_target: target, operations,
+        cursor: 0, pending: false, shutdown_requested: false, staging_id: new_staging_id(&record.scope)?,
+        published, approval_required: record.baseline.is_none(),
+    });
+    Ok(record)
+}
+
+/// Recheck both sides and replace only the plan. No transfers, deletions,
+/// retention cleanup, or shutdown requests are issued by this command.
+pub fn session_replan(config_path: &Path, job: &Job) -> io::Result<SessionStatus> {
+    let (config, scope) = session_config(config_path)?;
+    job.check_config(&config)?;
+    job.check()?;
+    let (mut store, record) = Store::open(&config.handoff.state_dir, &scope.key)?;
+    let pull = record.active.as_ref().ok_or_else(|| failure(3, "no interrupted transfer to replan"))?.pull;
+    if !pull { scope.check_local_roots()?; }
+    let mut remote = RemoteSync::new(config.clone(), job.clone());
+    connect(&mut remote)?;
+    job.emit(Event::Scanning);
+    let (source, target) = scope.snapshots(&config, &remote, pull)?;
+    let record = replan(record, source, target, config.handoff.delete_policy)?;
+    job.check()?;
+    store.save(&record)?;
+    status(record)
+}
+
 /// Configuration errors are returned directly. Once started, even interrupted jobs
 /// return a report so callers can distinguish a verified transfer from a failed shutdown.
 pub fn run_transfer(config_path: &Path, direction: Direction, options: TransferOptions<'_>, job: &Job) -> io::Result<TransferReport> {
     let config = crate::configure::get_transfer_config(config_path)?;
+    job.check_config(&config)?;
     let mut report = TransferReport {
         code: 0, state: TransferState::Failed, direction, changed: 0, deleted: 0, conflicts: 0,
         approval_digest: None, shutdown: None, error: None,
@@ -272,13 +423,17 @@ pub fn run_transfer(config_path: &Path, direction: Direction, options: TransferO
             return Err(failure(2, "--approve-initial requires the complete lowercase SHA-256 digest"));
         }
         let scope = Scope::new(&config)?;
-        let (store, mut record) = Store::open(&config.handoff.state_dir, &scope.key)?;
+        let (mut store, mut record) = Store::open(&config.handoff.state_dir, &scope.key)?;
+        if record.active.as_ref().is_some_and(|active| active.pull != (direction == Direction::Pull)) {
+            return Err(failure(3, "resume the interrupted transfer in its original direction, or use session abort before reversing"));
+        }
         let delay = config.handoff.reconnect_delay()?;
         loop {
             job.check()?;
+            if direction == Direction::Handoff { scope.check_local_roots()?; }
             let mut remote = RemoteSync::new(config.clone(), job.clone());
             let attempt = connect(&mut remote).and_then(|()| {
-                transfer(&config, config_path, &scope, &store, &mut record, &remote, &options, &mut report)
+                transfer(&config, config_path, &scope, &mut store, &mut record, &remote, &options, &mut report)
             });
             match attempt {
                 Err(error) if options.wait && retryable(&error) => {
@@ -324,77 +479,104 @@ fn connect(remote: &mut RemoteSync) -> io::Result<()> {
     })
 }
 
-fn transfer(config: &Config, config_path: &Path, scope: &Scope, store: &Store, record: &mut Record, remote: &RemoteSync, options: &TransferOptions<'_>, report: &mut TransferReport) -> io::Result<u8> {
+fn transfer(config: &Config, config_path: &Path, scope: &Scope, store: &mut Store, record: &mut Record, remote: &RemoteSync, options: &TransferOptions<'_>, report: &mut TransferReport) -> io::Result<u8> {
     let job = remote.job();
     let pull = report.direction == Direction::Pull;
     let shutdown = options.shutdown_source;
     job.emit(Event::Scanning);
-    let (source, target) = scope.snapshots(config, remote, pull, record.active.as_ref())?;
-    if source.is_empty() && record.baseline.is_none() { return Err(failure(2, "initial sending scope is missing or entirely excluded; no baseline or shutdown was authorized")); }
+    let (source, target) = scope.snapshots(config, remote, pull)?;
+    let fresh = record.active.is_none();
+    let mut progress_changed = false;
     if let Some(active) = &mut record.active {
-        if active.pull != pull { return Err(failure(3, "resume the interrupted transfer in its original direction before reversing")); }
+        if active.source != source {
+            return Err(failure(4, "source changed since the interrupted snapshot; restore it or run session replan"));
+        }
+        let cursor = active.cursor;
         active.reconcile(&target)?;
-        if active.source != source { return Err(failure(4, "source changed since the approved interrupted snapshot; restore it before resuming")); }
-        store.save(record)?;
+        progress_changed = active.cursor != cursor;
     } else {
         let (operations, conflicts) = plan_changes(record.baseline.as_ref(), &source, &target, config.handoff.delete_policy);
         report.conflicts = conflicts.len();
         if !conflicts.is_empty() { return Err(failure(3, conflicts.join("\n"))); }
-        report.changed = operations.iter().filter(|operation| operation.new.is_some()).count();
-        report.deleted = operations.len() - report.changed;
-        if record.baseline.is_none() {
-            let required = digest(&(&scope.key, pull, &source, &target))?;
-            if options.approve_initial != Some(required.as_str()) {
-                report.state = TransferState::NeedsApproval;
-                job.emit(Event::Approval {
-                    direction: report.direction, local: &scope.root,
-                    user: config.target.target_user.as_deref().unwrap_or(""),
-                    host: config.target.target_ip.as_deref().unwrap_or(""),
-                    remote: config.target.target_working_dir.as_deref().unwrap_or(""),
-                    operations: &operations,
-                });
-                report.approval_digest = Some(required);
-                return Ok(3);
-            }
+        if operations.is_empty() && !shutdown && record.baseline.as_ref() == Some(&source) {
+            // Both sides were just hashed. There is no publication to verify,
+            // baseline to advance, or shutdown to authorize on this path.
+            crate::retention::heartbeat(remote, pull)?;
+            job.check()?;
+            report.state = TransferState::Completed;
+            return Ok(0);
         }
-        let staging_id = digest(&(&scope.key, std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos()))?;
-        record.active = Some(Transfer { pull, source, original_target: target, operations, cursor: 0, pending: false, shutdown_requested: shutdown, staging_id });
-        store.save(record)?;
+        record.active = Some(Transfer {
+            pull, source, original_target: target, operations, cursor: 0, pending: false,
+            shutdown_requested: shutdown, staging_id: new_staging_id(&scope.key)?,
+            published: BTreeSet::new(), approval_required: record.baseline.is_none(),
+        });
     }
+    let active = record.active.as_mut().unwrap();
+    report.changed = active.operations.iter().filter(|operation| operation.new.is_some()).count();
+    report.deleted = active.operations.len() - report.changed;
+    if active.approval_required {
+        let required = approval_digest(&scope.key, active)?;
+        if options.approve_initial != Some(required.as_str()) {
+            report.state = TransferState::NeedsApproval;
+            job.emit(Event::Approval {
+                direction: report.direction, local: &scope.root,
+                user: config.target.target_user.as_deref().unwrap_or(""),
+                host: config.target.target_ip.as_deref().unwrap_or(""),
+                remote: config.target.target_working_dir.as_deref().unwrap_or(""),
+                operations: &active.operations,
+            });
+            report.approval_digest = Some(required);
+            return Ok(3);
+        }
+        active.approval_required = false;
+        progress_changed = true;
+    }
+    if report.deleted != 0 && !job.mass_delete_approved()
+        && active.operations[active.cursor..].iter().any(|op| op.new.is_none())
     {
-        let active = record.active.as_ref().unwrap();
-        report.changed = active.operations.iter().filter(|operation| operation.new.is_some()).count();
-        report.deleted = active.operations.len() - report.changed;
+        let tracked = record.baseline.as_ref().map_or(0, |tree| tree.len().saturating_sub(scope.roots.len()));
+        if config.retention.mass_delete(report.deleted, tracked) {
+            return Err(failure(3, format!("{} tracked deletions require explicit --approve-mass-delete; no changes made by this attempt", report.deleted)));
+        }
     }
-    while record.active.as_ref().unwrap().cursor < record.active.as_ref().unwrap().operations.len() {
+    job.check()?;
+    if fresh { store.save(record)?; }
+    else if progress_changed { store.save_progress(active)?; }
+
+    crate::retention::heartbeat(remote, pull)?;
+    let active = record.active.as_mut().unwrap();
+    while let Some(operation) = active.operations.get(active.cursor) {
         job.check()?;
-        record.active.as_mut().unwrap().pending = true;
-        store.save(record)?;
-        let active = record.active.as_mut().unwrap();
-        let operation = &active.operations[active.cursor];
-        let token = digest(&(&active.staging_id, operation))?;
-        apply(remote, scope, operation, pull, &token)?;
+        if !active.pending {
+            active.pending = true;
+            store.save_progress(active)?;
+        }
+        apply(remote, scope, operation, pull, &active.staging_id)?;
         active.cursor += 1;
         active.pending = false;
-        store.save(record)?;
-        let active = record.active.as_ref().unwrap();
+        store.save_progress(active)?;
         job.emit(Event::Progress {
-            path: Path::new(&active.operations[active.cursor - 1].path),
+            path: Path::new(&operation.path),
             completed: active.cursor, total: active.operations.len(),
         });
     }
     job.check()?;
     job.emit(Event::Verifying);
-    let (source, target) = scope.snapshots(config, remote, pull, record.active.as_ref())?;
-    let active = record.active.as_ref().unwrap();
+    let (source, target) = scope.snapshots(config, remote, pull)?;
     if source != active.source || target != active.expected_target() {
         return Err(failure(4, "final SHA-256 verification differs from approved source/destination snapshots; baseline not advanced"));
     }
+    job.check()?;
     let shutdown = shutdown && active.shutdown_requested;
     record.baseline = Some(source);
     record.active = None;
     store.save(record)?;
     report.state = TransferState::Completed;
+    crate::retention::heartbeat(remote, pull).map_err(|error| {
+        if job.is_cancelled() { failure(130, "operation cancelled after verification") }
+        else { failure(error_code(&error), format!("transfer verified; retention check failed: {error}")) }
+    })?;
     if shutdown {
         let shutdown_snapshot = digest(&(pull, record.baseline.as_ref().unwrap()))?;
         if record.shutdown_snapshot.as_ref() == Some(&shutdown_snapshot) {
@@ -432,30 +614,23 @@ fn transfer(config: &Config, config_path: &Path, scope: &Scope, store: &Store, r
     Ok(0)
 }
 
-fn apply(remote: &RemoteSync, scope: &Scope, operation: &Operation, pull: bool, token: &str) -> io::Result<()> {
+fn apply(remote: &RemoteSync, scope: &Scope, operation: &Operation, pull: bool, staging_id: &str) -> io::Result<()> {
     let path = scope.root.join(&operation.path);
-    let actual = if pull { crate::full_sync::local_state(&path, remote.job())? } else { remote.path_state(&path)? };
-    remote.job().check()?;
-    if actual != operation.old { return Err(failure(3, format!("destination changed before publication: {}", path.display()))); }
+    // Staged transfers and quarantine each check the exact old state before
+    // mutation. Do not re-read an entire destination file here as well.
     match &operation.new {
-        Some(PathState::File(hash)) if pull => remote.download_file_staged(&path, hash, operation.old.as_ref(), token),
-        Some(PathState::File(hash)) => remote.upload_file_staged(&path, hash, operation.old.as_ref(), token),
-        Some(PathState::Directory) if pull => crate::platform::create_dir_all(&path),
-        Some(PathState::Directory) => remote.create_remote_dir(&path),
-        None if pull => {
-            let parent = path.parent().ok_or_else(|| failure(2, "delete has no parent"))?;
-            let directory = crate::storage::open_directory(parent)?;
-            let name = path.file_name().ok_or_else(|| failure(2, "delete has no filename"))?;
-            match operation.old.as_ref().unwrap() {
-                PathState::Directory => directory.remove_dir(name)?,
-                PathState::File(_) => directory.remove_file(name)?,
-            }
-            // Windows has no directory fsync. The next journal write uses write-through.
-            #[cfg(unix)]
-            crate::platform::sync_directory_handle(&directory)?;
-            Ok(())
+        Some(PathState::File(hash)) => {
+            let token = digest(&(staging_id, operation))?;
+            if pull { remote.download_file_staged(&path, hash, operation.old.as_ref(), &token) }
+            else { remote.upload_file_staged(&path, hash, operation.old.as_ref(), &token) }
         }
-        None => remote.remove_verified(&path, operation.old.as_ref().unwrap()),
+        Some(PathState::Directory) => {
+            let actual = if pull { crate::full_sync::local_state(&path, remote.job())? } else { remote.path_state(&path)? };
+            remote.job().check()?;
+            if actual != operation.old { return Err(failure(3, format!("destination changed before publication: {}", path.display()))); }
+            if pull { crate::platform::create_dir_all(&path) } else { remote.create_remote_dir(&path) }
+        }
+        None => crate::retention::quarantine(remote, pull, &path, operation.old.as_ref().unwrap()),
     }.map_err(|error| {
         if error_code(&error) == 3 || error_code(&error) == 130 { error }
         else if error.kind() == io::ErrorKind::InvalidData { failure(4, error.to_string()) }
@@ -488,6 +663,80 @@ mod tests {
         assert!(!plan_changes(Some(&old), &Snapshot::new(), &target, DeletePolicy::TrackedOnly).1.is_empty());
         let operations = plan_changes(Some(&old), &Snapshot::new(), &old, DeletePolicy::TrackedOnly).0;
         assert_eq!(operations.iter().map(|operation| operation.path.as_str()).collect::<Vec<_>>(), ["dir/known", "dir"]);
+    }
+
+    #[test]
+    fn one_missing_or_replaced_root_blocks_the_entire_scope() {
+        let scope = Scope {
+            root: "work".into(), roots: vec!["work/one".into(), "work/two".into()],
+            excludes: GlobSetBuilder::new().build().unwrap(), key: digest(&"scope").unwrap(),
+        };
+        let mut source = tree(&[("one", PathState::Directory), ("one/a", file("still here"))]);
+        assert!(scope.require_roots(&source).is_err());
+        source.insert("two".into(), file("not a directory"));
+        assert!(scope.require_roots(&source).is_err());
+        source.insert("two".into(), PathState::Directory);
+        scope.require_roots(&source).unwrap();
+        assert!(scope.excluded(Path::new("work/one/.handrel-retention/data")).unwrap());
+        assert!(validate_path("one/.handrel-retention/data").is_err());
+    }
+
+    fn interrupted() -> Record {
+        let baseline = tree(&[("x", file("old"))]);
+        let original_target = tree(&[("x", file("old")), ("other", file("receiver-only"))]);
+        let source = tree(&[("x", file("sent"))]);
+        let (operations, _) = plan_changes(Some(&baseline), &source, &original_target, DeletePolicy::TrackedOnly);
+        Record {
+            scope: digest(&"scope").unwrap(), baseline: Some(baseline),
+            active: Some(Transfer {
+                pull: true, source, original_target, operations, cursor: 0, pending: true,
+                shutdown_requested: true, staging_id: digest(&"previous").unwrap(),
+                published: BTreeSet::new(), approval_required: false,
+            }),
+            shutdown: Some("UNKNOWN".into()), shutdown_snapshot: Some(digest(&"fence").unwrap()),
+            ..Record::default()
+        }
+    }
+
+    #[test]
+    fn repeated_replans_trust_only_proven_publications_and_do_not_advance_baseline() {
+        let target = tree(&[("x", file("sent")), ("other", file("receiver-only"))]);
+        let mut record = interrupted();
+        for revision in ["updated", "updated again"] {
+            let source = tree(&[("x", file(revision))]);
+            record = replan(record, source, target.clone(), DeletePolicy::TrackedOnly).unwrap();
+            let active = record.active.as_ref().unwrap();
+            assert_eq!(active.operations[0].old, Some(file("sent")));
+            assert_eq!(active.operations[0].new, Some(file(revision)));
+            assert!(!active.shutdown_requested);
+            assert_eq!(record.baseline.as_ref().unwrap()["x"], file("old"));
+            assert_eq!(record.shutdown.as_deref(), Some("UNKNOWN"));
+        }
+        let changed = tree(&[("x", file("sent")), ("other", file("new source file"))]);
+        assert!(replan(record, changed, target, DeletePolicy::TrackedOnly).is_err());
+    }
+
+    #[test]
+    fn replan_rejects_independent_edits_even_when_the_new_source_matches_them() {
+        let target = tree(&[("x", file("independent")), ("other", file("receiver-only"))]);
+        assert!(replan(interrupted(), target.clone(), target, DeletePolicy::TrackedOnly).is_err());
+        let target = tree(&[("x", file("sent")), ("other", file("external edit"))]);
+        assert!(replan(interrupted(), Snapshot::new(), target, DeletePolicy::TrackedOnly).is_err());
+    }
+
+    #[test]
+    fn initial_replan_requires_a_new_snapshot_bound_approval() {
+        let mut record = interrupted();
+        record.baseline = None;
+        let target = tree(&[("x", file("sent")), ("other", file("receiver-only"))]);
+        let source = tree(&[("x", file("latest"))]);
+        let required = digest(&(&record.scope, true, &source, &target)).unwrap();
+        let record = replan(record, source, target, DeletePolicy::TrackedOnly).unwrap();
+        let status = status(record).unwrap();
+        assert_eq!(status.approval_digest, Some(required));
+        assert_eq!(status.completed, 0);
+        assert!(!status.pending);
+        assert_eq!(status.direction, Some(Direction::Pull));
     }
 
     #[test]

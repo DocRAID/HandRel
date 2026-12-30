@@ -138,6 +138,70 @@ fn config_path_reports_default_and_override_without_creating_files() {
     assert!(fs::read_dir(&dir.0).unwrap().next().is_none());
 }
 
+fn json_result(output: Output, command: &str, code: i32) -> serde_json::Value {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(code), "{stderr}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {:?}; {stderr}", String::from_utf8_lossy(&output.stdout)));
+    assert_eq!(result["command"], command, "{result}");
+    assert_eq!(result["code"], code, "{result}");
+    assert_eq!(result["success"], code == 0, "{result}");
+    assert!(result.get("data").is_some(), "{result}");
+    if code == 0 {
+        assert_eq!(result.get("error"), Some(&serde_json::Value::Null), "{result}");
+    } else {
+        assert!(result["error"].as_str().is_some_and(|s| !s.is_empty()), "{result}");
+    }
+    result
+}
+
+#[test]
+fn json_inspection_and_parse_failures_write_one_result_without_side_effects() {
+    let dir = TestDir::new();
+    let path = json_result(dir.run(&["config", "path", "--json"]), "config path", 0);
+    assert_eq!(Path::new(path["data"]["path"].as_str().unwrap()), dir.config_path());
+    let profiles = json_result(dir.run(&["--json", "config", "profiles"]), "config profiles", 0);
+    assert_eq!(profiles["data"]["profiles"], serde_json::json!([]));
+    let version = json_result(dir.run(&["--version", "--json"]), "handrel", 0);
+    assert_eq!(version["data"]["version"], env!("CARGO_PKG_VERSION"));
+    let help = json_result(dir.run(&["--json", "sync", "--help"]), "sync", 0);
+    assert!(help["data"]["help"].as_str().unwrap().contains("--basis"));
+
+    for (args, name) in [
+        (vec!["--json", "unknown"], "handrel"),
+        (vec!["restore", "--json"], "restore"),
+        (vec!["sync", "--bogus", "--json"], "sync"),
+        (vec!["sync", "--basis", "source", "--json"], "sync"),
+        (vec!["--json", "sync", "--status", "--retry-failed"], "sync"),
+        (vec!["--json", "trash", "delete", "id"], "trash delete"),
+        (vec!["session", "abort", "--json"], "session abort"),
+        (vec!["config", "path", "--profile", "../other", "--json"], "config path"),
+    ] {
+        let error = json_result(dir.run(&args), name, 2);
+        assert!(error["data"].is_null(), "{error}");
+        if matches!(name, "session abort" | "trash delete") {
+            assert!(error["error"].as_str().unwrap().contains("--yes"), "{error}");
+        }
+    }
+    assert!(fs::read_dir(&dir.0).unwrap().next().is_none());
+}
+
+#[test]
+fn json_local_backup_and_restore_are_scriptable_with_spaces_and_no_config() {
+    let dir = TestDir::new();
+    write_source(&dir.0);
+    let backup = json_result(dir.run(&[
+        "backup", "--source", "source", "--targets", "my backup", "--json",
+    ]), "backup", 0);
+    assert_eq!(backup["data"]["targets"], serde_json::json!(["my backup"]));
+    assert_eq!(backup["data"]["retention_enabled"], false);
+    let restored = json_result(dir.run(&[
+        "--json", "restore", "--backup-path", "my backup", "--restore-to", "my restore",
+    ]), "restore", 0);
+    assert_eq!(restored["data"]["restore_to"], "my restore");
+    assert_eq!(fs::read(dir.0.join("my restore/nested/data.bin")).unwrap(), b"real backup data\0\xff");
+}
+
 #[cfg(not(any(target_os = "macos", windows)))]
 #[test]
 fn config_path_uses_only_absolute_xdg_config_home() {

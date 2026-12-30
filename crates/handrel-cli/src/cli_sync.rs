@@ -1,14 +1,60 @@
-use handrel_core::{Choice, Difference};
+use clap::ValueEnum;
+use handrel_core::{Choice, Difference, Job};
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
-pub fn choose(differences: &BTreeMap<PathBuf, Difference>) -> io::Result<Choice> {
-    let mut output = io::stdout().lock();
-    if !show_differences(differences, &mut output)? {
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(super) enum Basis {
+    Source,
+    Target,
+    Skip,
+}
+
+pub(super) fn check_basis(basis: Option<Basis>, json: bool) -> io::Result<()> {
+    if basis.is_none() && (json || !io::stdin().is_terminal()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "noninteractive sync --all requires --basis source, --basis target or --basis skip",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn choose(
+    differences: &BTreeMap<PathBuf, Difference>,
+    basis: Option<Basis>,
+    job: &Job,
+) -> io::Result<Choice> {
+    if !show_differences(differences, &mut io::stderr())? {
         return Ok(Choice::Skip);
     }
-    select(&mut io::stdin().lock(), &mut output)
+    if let Some(basis) = basis {
+        return Ok(match basis {
+            Basis::Source => Choice::Source,
+            Basis::Target => Choice::Target,
+            Basis::Skip => Choice::Skip,
+        });
+    }
+
+    // A blocking terminal read is not portably interrupted by Ctrl+C. Keep the
+    // sync thread free to unwind the watchers and release the journal lock.
+    let (send, recv) = mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        let _ = send.send(select(&mut io::stdin().lock(), &mut io::stderr()));
+    })?;
+    loop {
+        match recv.recv_timeout(Duration::from_millis(100)) {
+            Ok(choice) => return choice,
+            Err(RecvTimeoutError::Timeout) if job.is_cancelled() => return Ok(Choice::Skip),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("initial sync selection stopped"));
+            }
+        }
+    }
 }
 
 fn show_differences(

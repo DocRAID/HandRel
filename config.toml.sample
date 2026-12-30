@@ -12,6 +12,9 @@ target_ip = "192.168.~.~"
 # target_known_hosts = "~/.ssh/known_hosts"
 target_user = "backup"
 target_working_dir = "./files"  # 원격 SFTP 서버가 해석하는 경로
+# auto: 원격 SHA-256을 우선 사용, 지원하지 않으면 경고 후 SFTP로 읽음
+# required: 원격 계산만 허용. sftp: 이전처럼 내려받아 계산
+remote_hash = "required"
 # 로그인 방법을 선택하세요. 비어 있지 않은 비밀번호가 우선이며 실패해도 키로 전환하지 않습니다.
 # target_use_keyring = true      # target_password 대신 사용. handrel credential set 으로 등록
 # target_password = "password"
@@ -23,6 +26,31 @@ applier_thread = 3
 [backup]
 source = "./source"
 targets = ["./target1", "./target2"]
+
+[backup.retention]
+enabled = false                  # true일 때만 검증 완료된 과거 백업 세대 전체를 정리
+policy = "threshold"
+keep_last = 3
+retention_time = "30d"
+disk_usage_limit = 90
+disk_usage_target = 80
+
+[retention]
+enabled = true                   # false는 휴지통을 사용하지 않음. 삭제 자체를 끄려면 별도 설정
+policy = "hybrid"                # time / on-demand / threshold / hybrid
+retention_time = "30d"           # time·threshold에 48시간을 적용하려면 "48h"
+minimum_retention_time = "48h"   # on-demand·hybrid의 공간 부족 시에도 보장
+heartbeat_interval = "5m"
+disk_usage_limit = 90
+disk_usage_target = 80
+reserve_space = "0B"             # 예: "5GB" — 임시 파일을 저장한 뒤에도 확보할 여유 공간
+
+[retention.safety]
+protect_missing_root = true
+protect_modified_target = true
+require_mass_delete_approval = true
+max_delete_count = 100
+max_delete_percent = 20
 
 
 [handoff]
@@ -38,7 +66,7 @@ conflict_policy = "abort"
 # "none": 보내는 쪽에서 지워도 받는 쪽에서 지우지 않음.
 delete_policy = "tracked-only"
 
-allow_source_shutdown = true
+allow_source_shutdown = false
 # Linux: /usr/bin/systemctl --no-ask-password poweroff; macOS: /sbin/shutdown -h now.
 # Windows 원격 종료: Windows 빌드에서만 shutdown.exe /s /t 0.
 

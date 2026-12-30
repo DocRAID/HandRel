@@ -219,6 +219,10 @@ fn run_recovery(root: &Path) {
     verify_posix_rename(&denied_root, &denied, &user, false);
     let config = Config {
         sync_directory: None,
+        config_file: Default::default(),
+        revision: String::new(),
+        transfer_mode: false,
+        retention: Default::default(),
         source: SourceConfig {
             working_dir: Some(source.to_str().unwrap().into()),
             reflect_temporary_file: false,
@@ -235,6 +239,7 @@ fn run_recovery(root: &Path) {
             target_working_dir: Some(process::sftp_path(&destination)),
             target_port: Some(server.address.port()),
             target_known_hosts: Some(root.join("known_hosts")),
+            remote_hash: Default::default(),
         },
         system: SystemConfig { applier_thread: Some(1) },
         backup: None,
@@ -250,6 +255,8 @@ fn run_recovery(root: &Path) {
         assert_eq!(fs::read(&local).unwrap(), payload);
     }
     let queue = Arc::new(Mutex::new(ActionQueue::open(&config).unwrap()));
+    let original = crate::util::calculate_hash(&destination.join("payload"), &crate::Job::default()).unwrap();
+    queue.lock().unwrap().track(local.clone(), crate::util::PathState::File(original)).unwrap();
     queue.lock().unwrap().push(
         FileAction { act: ActionDetermine::ModifyFile, path: local.clone(), dest: None, tracker: None },
         SystemTime::now(),
@@ -284,7 +291,7 @@ fn run_recovery(root: &Path) {
             fs::read_to_string(root.join("sshd.log")).unwrap()
         )
     });
-    remote.validate_path_access().unwrap();
+    assert_eq!(remote.path_state(&local).unwrap().as_ref(), queue.lock().unwrap().tracked(&local));
     apply_until_stopped(remote, Arc::clone(&queue));
     let partial = proxy.interrupted_bytes();
     assert!(partial > 0 && partial < payload.len() as u64, "interrupted bytes: {partial}");
@@ -302,6 +309,7 @@ fn run_recovery(root: &Path) {
     assert_eq!(queue.lock().unwrap().front().unwrap().unwrap().action.path, local);
     let remote = RemoteSync::with_test_connection(config.clone(), server.address, root.join("known_hosts"));
     assert!(!remote.is_connected());
+    queue.lock().unwrap().retry_now().unwrap();
     apply_until_stopped(remote, Arc::clone(&queue));
     assert_eq!(fs::read(destination.join("payload")).unwrap(), payload); assert!(queue.lock().unwrap().front().unwrap().is_none());
     drop(queue);

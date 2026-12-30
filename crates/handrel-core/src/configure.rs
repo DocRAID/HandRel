@@ -13,15 +13,31 @@ pub struct Config {
     pub backup: Option<BackupConfig>,
     #[serde(default)]
     pub handoff: HandoffConfig,
+    #[serde(default)]
+    pub retention: crate::RetentionConfig,
+    #[serde(skip)]
+    pub(crate) config_file: PathBuf,
+    #[serde(skip)]
+    pub(crate) revision: String,
+    #[serde(skip)]
+    pub(crate) transfer_mode: bool,
     #[serde(skip)]
     pub(crate) sync_directory: Option<PathBuf>,
 }
 
-#[derive(Debug, Default, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct BackupConfig {
     pub source: Option<PathBuf>,
     #[serde(default)]
     pub targets: Vec<PathBuf>,
+    #[serde(default = "crate::RetentionConfig::disabled")]
+    pub retention: crate::RetentionConfig,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self { source: None, targets: Vec::new(), retention: crate::RetentionConfig::disabled() }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -35,6 +51,15 @@ pub struct SourceConfig {
     pub pending_delete_time: Option<String>,
     pub path_list: Option<Vec<String>>, //(optional) Path to detect under the working directory. Default: <working_dir>/
 }
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemoteHash {
+    #[default]
+    Auto,
+    Required,
+    Sftp,
+}
+
 #[derive(Deserialize, Clone)]
 pub struct TargetConfig {
     //External to apply change points
@@ -47,6 +72,8 @@ pub struct TargetConfig {
     pub target_working_dir: Option<String>, // Working directory
     pub target_port: Option<u16>,
     pub target_known_hosts: Option<PathBuf>,
+    #[serde(default)]
+    pub remote_hash: RemoteHash,
 }
 
 impl std::fmt::Debug for TargetConfig {
@@ -138,7 +165,8 @@ fn parse_error(path: &Path, contents: &str, err: toml::de::Error) -> io::Error {
 
 pub fn get_config(path: &Path) -> io::Result<Config> {
     let contents = read_config(path)?;
-    let config: Config = toml::from_str(&contents).map_err(|err| parse_error(path, &contents, err))?;
+    let mut config: Config = toml::from_str(&contents).map_err(|err| parse_error(path, &contents, err))?;
+    config.bind_file(path, &contents)?;
     config.target.keyring_enabled().map_err(|err| {
         config_error(format!("Invalid configuration {}: {err}", path.display()))
     })?;
@@ -239,6 +267,8 @@ pub fn get_transfer_config(path: &Path) -> io::Result<Config> {
         }
     }
     let mut config: Config = value.try_into().map_err(|err| parse_error(path, &contents, err))?;
+    config.bind_file(path, &contents)?;
+    config.transfer_mode = true;
     let absolute = std::path::absolute(path)?;
     let parent = absolute.parent().ok_or_else(|| config_error("configuration path has no parent"))?;
     config.resolve_transfer(parent).map_err(|err| {
@@ -248,6 +278,62 @@ pub fn get_transfer_config(path: &Path) -> io::Result<Config> {
 }
 
 impl Config {
+    fn bind_file(&mut self, path: &Path, contents: &str) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+        self.config_file = fs::canonicalize(path)?;
+        self.revision = format!("{:x}", Sha256::digest(contents.as_bytes()));
+        self.retention.validate()?;
+        if let Some(backup) = &self.backup { backup.retention.validate()?; }
+        Ok(())
+    }
+
+    /// Opaque settings revision, used to bind a UI confirmation to the bytes that were shown.
+    pub fn revision(&self) -> &str { &self.revision }
+
+    pub(crate) fn work_root(&self) -> io::Result<PathBuf> {
+        let root = self.source.working_dir.as_deref().map(str::trim)
+            .filter(|s| !s.is_empty()).unwrap_or(".");
+        lexical_absolute(&std::env::current_dir()?.join(crate::platform::expand_home(Path::new(root))?))
+    }
+
+    pub(crate) fn sync_roots(&self) -> io::Result<Vec<PathBuf>> {
+        let root = self.work_root()?;
+        if let Some(remote) = self.target.target_working_dir.as_deref() {
+            if remote.replace('\\', "/").split('/').any(|s| s == ".." || s.eq_ignore_ascii_case(".handrel-retention")) {
+                return Err(config_error("unsafe remote target root"));
+            }
+        }
+        let mut roots = Vec::new();
+        if let Some(paths) = &self.source.path_list {
+            for name in paths {
+                let path = lexical_absolute(&root.join(name))?;
+                if name.is_empty() || !path.starts_with(&root) || crate::retention::reserved(&path) {
+                    return Err(config_error("sync paths must remain inside working_dir and outside the trash"));
+                }
+                roots.push(path);
+            }
+        }
+        if roots.is_empty() { roots.push(root); }
+        roots.sort();
+        if roots.windows(2).any(|pair| pair[1].starts_with(&pair[0])) || roots.iter().any(|p| crate::retention::reserved(p)) {
+            return Err(config_error("sync roots must not overlap or include a reserved retention directory"));
+        }
+        Ok(roots)
+    }
+
+    pub(crate) fn identity(&self) -> io::Result<String> {
+        let root = self.work_root()?;
+        let names = self.sync_roots()?.iter().map(|p| {
+            path_text(p.strip_prefix(&root).map_err(|_| config_error("invalid scope path"))?)
+        }).collect::<io::Result<Vec<_>>>()?;
+        let local = path_text(&root)?;
+        #[cfg(windows)]
+        let local = local.strip_prefix(r"\\?\").unwrap_or(&local);
+        crate::handoff::digest(&("retention-v1", &self.config_file, local, names,
+            &self.target.target_ip, self.target.target_port.unwrap_or(22),
+            &self.target.target_user, &self.target.target_working_dir))
+    }
+
     fn resolve_transfer(&mut self, base: &Path) -> io::Result<()> {
         self.handoff.reconnect_delay()?;
         if self.handoff.conflict_policy != "abort" {
@@ -319,6 +405,9 @@ impl Config {
             Err(err) => return Err(err),
         }
         for (index, path) in paths.iter().enumerate() {
+            if crate::retention::reserved(path) {
+                return Err(config_error("the retention directory cannot be a work root"));
+            }
             if !path.starts_with(&root) {
                 return Err(config_error("source paths must remain inside working_dir"));
             }

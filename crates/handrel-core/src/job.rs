@@ -10,6 +10,7 @@ use std::time::Duration;
 #[non_exhaustive]
 pub enum Event<'a> {
     Connecting,
+    Warning { message: &'a str },
     Retrying { error: &'a io::Error, delay: Duration },
     Scanning,
     Comparing { local: &'a Path, remote: &'a str },
@@ -30,15 +31,36 @@ type Observer = dyn Fn(Event<'_>) + Send + Sync;
 pub struct Job {
     running: Arc<AtomicBool>,
     observer: Option<Arc<Observer>>,
+    mass_delete: bool,
+    revision: Option<Arc<str>>,
 }
 
 impl Default for Job {
     fn default() -> Self {
-        Self { running: Arc::new(AtomicBool::new(true)), observer: None }
+        Self { running: Arc::new(AtomicBool::new(true)), observer: None, mass_delete: false, revision: None }
     }
 }
 
 impl Job {
+    pub fn with_mass_delete_approval(mut self, approved: bool) -> Self {
+        self.mass_delete = approved;
+        self
+    }
+
+    pub fn mass_delete_approved(&self) -> bool { self.mass_delete }
+
+    pub fn with_config_revision(mut self, revision: String) -> Self {
+        self.revision = Some(revision.into());
+        self
+    }
+
+    pub(crate) fn check_config(&self, config: &crate::Config) -> io::Result<()> {
+        if self.revision.as_deref().is_some_and(|expected| expected != config.revision()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "configuration changed; reload and confirm again"));
+        }
+        Ok(())
+    }
+
     /// Executes synchronously on the emitting thread, possibly a backup worker.
     pub fn with_observer(mut self, observer: impl Fn(Event<'_>) + Send + Sync + 'static) -> Self {
         self.observer = Some(Arc::new(observer));

@@ -1,8 +1,11 @@
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
+#[cfg(unix)]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -77,11 +80,79 @@ fn transfer_commands_report_real_configuration_errors_without_mutation() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains("config.toml"), "{stderr}");
             assert!(stderr.contains("kind="), "{stderr}");
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["command"], command);
+            assert_eq!(result["direction"], command);
+            assert_eq!(result["state"], "FAILED");
+            assert_eq!(result["code"], 2);
+            assert_eq!(result["success"], false);
+            assert!(result["error"].as_str().unwrap().contains("config.toml"), "{result}");
+            assert!(result["data"].is_null());
             assert!(!fixture.0.join(".handrel").exists());
         }
         let output = fixture.run(&[command, "--config", "missing custom.toml"]);
         assert_eq!(output.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&output.stderr).contains("missing custom.toml"));
+    }
+}
+
+#[test]
+fn empty_session_queue_and_local_trash_can_be_inspected_offline_without_creating_state() {
+    let fixture = Fixture::new();
+    fixture.offline_config();
+    let entries = || {
+        [fixture.0.clone(), fixture.0.join("work")].into_iter()
+            .flat_map(|dir| fs::read_dir(dir).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = entries();
+    for args in [
+        &["session", "status"][..],
+        &["session", "inspect"],
+        &["sync", "--status"],
+        &["trash", "--local", "list"],
+        &["trash", "status", "--local"],
+        &["trash", "clean", "--local", "--dry-run"],
+    ] {
+        let mut argv = vec!["--config", "config.toml", "--json"];
+        argv.extend_from_slice(args);
+        let output = fixture.run(&argv);
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["success"], true, "{result}");
+        let data = &result["data"];
+        match args[0] {
+            "session" => assert_eq!(data["active"], false, "{result}"),
+            "sync" => assert_eq!(data["pending"], 0, "{result}"),
+            _ => {
+                assert_eq!(data["side"], "local", "{result}");
+                assert_eq!(data["bytes"], 0, "{result}");
+                if args[1] == "clean" { assert_eq!(data["dry_run"], true, "{result}"); }
+            }
+        }
+        assert_eq!(entries(), before, "{args:?} modified the filesystem");
+    }
+}
+
+#[test]
+fn redirected_or_json_full_sync_requires_a_basis_before_network_or_queue_access() {
+    let fixture = Fixture::new();
+    fixture.offline_config();
+    for args in [
+        vec!["--config", "config.toml", "sync", "--all"],
+        vec!["--config", "config.toml", "--json", "sync", "--all"],
+    ] {
+        let output = fixture.run(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--basis"));
+        if args.contains(&"--json") {
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["command"], "sync");
+            assert!(result["error"].as_str().unwrap().contains("--basis"));
+        }
+        assert!(!fixture.0.join(".handrel-sync-queue.json").exists());
+        assert_eq!(fs::read(fixture.0.join("work/file")).unwrap(), b"preserve me");
     }
 }
 
@@ -94,6 +165,10 @@ fn offline_transfer_fails_instead_of_claiming_a_reservation() {
         assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
         let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["state"], "FAILED"); assert_eq!(result["direction"], command);
+        assert_eq!(result["code"], 1);
+        assert_eq!(result["success"], false);
+        assert_eq!(result["data"]["direction"], command);
+        assert_eq!(result["data"]["state"], result["state"]);
         assert!(result["error"].as_str().unwrap().contains(&address), "{result}");
         assert_eq!(fs::read(fixture.0.join("work/file")).unwrap(), b"preserve me");
     }
@@ -126,5 +201,8 @@ fn foreground_wait_stays_alive_until_ctrl_c_and_preserves_source() {
     assert_eq!(status.code(), Some(130));
     let result: serde_json::Value = serde_json::from_slice(&fs::read(fixture.0.join("out")).unwrap()).unwrap();
     assert_eq!(result["state"], "CANCELLED");
+    assert_eq!(result["code"], 130);
+    assert_eq!(result["success"], false);
+    assert_eq!(result["data"]["state"], "CANCELLED");
     assert_eq!(fs::read(fixture.0.join("work/file")).unwrap(), b"preserve me");
 }

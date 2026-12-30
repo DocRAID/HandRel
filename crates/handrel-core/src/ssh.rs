@@ -43,14 +43,41 @@ fn connection_error(kind: ConnectErrorKind, message: impl std::fmt::Display) -> 
 }
 
 
+pub(crate) fn transport_kind(code: ssh2::ErrorCode) -> Option<io::ErrorKind> {
+    use ssh2::ErrorCode::{Session, SFTP};
+    match code {
+        Session(raw::LIBSSH2_ERROR_SOCKET_SEND | raw::LIBSSH2_ERROR_SOCKET_RECV
+            | raw::LIBSSH2_ERROR_SOCKET_DISCONNECT | raw::LIBSSH2_ERROR_BAD_SOCKET)
+        | SFTP(raw::LIBSSH2_FX_NO_CONNECTION | raw::LIBSSH2_FX_CONNECTION_LOST) => {
+            Some(io::ErrorKind::ConnectionAborted)
+        }
+        Session(raw::LIBSSH2_ERROR_TIMEOUT | raw::LIBSSH2_ERROR_SOCKET_TIMEOUT
+            | raw::LIBSSH2_ERROR_EAGAIN) => Some(io::ErrorKind::TimedOut),
+        _ => None,
+    }
+}
+
+// ssh2's Read/Write implementations discard the ssh2::Error when converting to
+// io::Error. Recover the transport failure before any other session operation.
+pub(crate) fn stream_error(session: &Session, error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return io::Error::new(io::ErrorKind::TimedOut, error);
+    }
+    if error.kind() == io::ErrorKind::Other {
+        if let Some(ssh) = ssh2::Error::last_session_error(session) {
+            if let Some(kind) = transport_kind(ssh.code()) {
+                return io::Error::new(kind, ssh);
+            }
+        }
+    }
+    error
+}
+
 fn handshake_error(error: ssh2::Error) -> ConnectError {
-    let kind = match error.code() {
-        ssh2::ErrorCode::Session(
-            raw::LIBSSH2_ERROR_SOCKET_SEND | raw::LIBSSH2_ERROR_SOCKET_RECV
-            | raw::LIBSSH2_ERROR_SOCKET_DISCONNECT | raw::LIBSSH2_ERROR_TIMEOUT
-            | raw::LIBSSH2_ERROR_SOCKET_TIMEOUT | raw::LIBSSH2_ERROR_EAGAIN,
-        ) => ConnectErrorKind::Unavailable,
-        _ => ConnectErrorKind::Protocol,
+    let kind = if transport_kind(error.code()).is_some() {
+        ConnectErrorKind::Unavailable
+    } else {
+        ConnectErrorKind::Protocol
     };
     connection_error(kind, error)
 }
@@ -92,8 +119,7 @@ pub fn connect(endpoint: SshEndpoint<'_>) -> Result<Session, ConnectError> {
     })?;
     let (key, _) = session.host_key().ok_or_else(|| trust_error("server did not provide a host key".into()))?;
     check_known_host(&hosts, endpoint.host, endpoint.port, key).map_err(|err| trust_error(err.to_string()))?;
-    authenticate(&session, endpoint)
-        .map_err(|err| connection_error(Authentication, err))?;
+    authenticate(&session, endpoint)?;
     session.set_keepalive(true, 30);
     Ok(session)
 }
@@ -190,10 +216,13 @@ unsafe fn session_error(
     } else {
         String::from_utf8_lossy(slice::from_raw_parts(message.cast(), length as usize)).into_owned()
     };
-    let unsupported = result == Some(raw::LIBSSH2_FX_OP_UNSUPPORTED)
-        || status == Some(raw::LIBSSH2_FX_OP_UNSUPPORTED as _);
+    let transport = result.and_then(|rc| transport_kind(ssh2::ErrorCode::Session(rc)))
+        .or_else(|| transport_kind(ssh2::ErrorCode::Session(code)))
+        .or_else(|| status.and_then(|rc| transport_kind(ssh2::ErrorCode::SFTP(rc as c_int))));
+    let unsupported = transport.is_none() && (result == Some(raw::LIBSSH2_FX_OP_UNSUPPORTED)
+        || status == Some(raw::LIBSSH2_FX_OP_UNSUPPORTED as _));
     io::Error::new(
-        if unsupported { io::ErrorKind::Unsupported } else { io::ErrorKind::Other },
+        transport.unwrap_or(if unsupported { io::ErrorKind::Unsupported } else { io::ErrorKind::Other }),
         format!(
             "{operation} failed (return {}, SSH {code}, SFTP {status:?}): {message}{}",
             result.unwrap_or(code),
@@ -201,7 +230,8 @@ unsafe fn session_error(
         ),
     )
 }
-fn authenticate(session: &Session, endpoint: SshEndpoint<'_>) -> io::Result<()> {
+
+fn authenticate(session: &Session, endpoint: SshEndpoint<'_>) -> Result<(), ConnectError> {
     let SshEndpoint { user, host, port, authentication, .. } = endpoint;
     let (result, method, setting) = match authentication {
         SshAuthentication::Password(password) => (
@@ -211,7 +241,8 @@ fn authenticate(session: &Session, endpoint: SshEndpoint<'_>) -> io::Result<()> 
         ),
         SshAuthentication::Keyring => {
             // Use only the endpoint that passed host verification, never a separate lookup target.
-            let password = crate::credentials::get_password(host, port, user)?;
+            let password = crate::credentials::get_password(host, port, user)
+                .map_err(|error| connection_error(ConnectErrorKind::Authentication, error))?;
             (
                 session.userauth_password(user, &password),
                 "password",
@@ -225,10 +256,13 @@ fn authenticate(session: &Session, endpoint: SshEndpoint<'_>) -> io::Result<()> 
         ),
     };
     result.map_err(|err| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("SSH {method} authentication failed for {user}@{host} using {setting}: {:?}", err.code()),
-        )
+        if transport_kind(err.code()).is_some() {
+            connection_error(ConnectErrorKind::Unavailable,
+                format_args!("SSH connection lost during {method} authentication for {user}@{host}: {}", err.code()))
+        } else {
+            connection_error(ConnectErrorKind::Authentication,
+                format_args!("SSH {method} authentication failed for {user}@{host} using {setting}: {:?}", err.code()))
+        }
     })
 }
 
@@ -265,6 +299,22 @@ mod tests {
         };
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
         assert!(error.to_string().contains("replacing an existing file requires posix-rename@openssh.com"));
+    }
+
+    #[test]
+    fn interrupted_rename_preserves_retryable_transport_error() {
+        let session = ssh2::Session::new().unwrap();
+        let mut guard = session.raw();
+        for (rc, status, expected) in [
+            (-43, 0, std::io::ErrorKind::ConnectionAborted),
+            (-9, 8, std::io::ErrorKind::TimedOut),
+            (-31, 7, std::io::ErrorKind::ConnectionAborted),
+        ] {
+            let error = unsafe {
+                super::session_error(&mut *guard, "replacement", Some(rc), Some(status))
+            };
+            assert_eq!(error.kind(), expected);
+        }
     }
 
     #[test]

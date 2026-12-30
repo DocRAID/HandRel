@@ -1,12 +1,16 @@
 //! Terminal-independent desktop/interactive task state. Core operations run on a worker;
 //! the foreground reads one latest progress snapshot and responds to explicit decisions.
 use handrel_core::{self as core, Config, Event, Job, TransferOptions, TransferState};
-pub use handrel_core::{Choice, Direction};
+pub use handrel_core::{
+    Choice, Direction, RetentionConfig, RetentionPolicy, TrashAction, TrashItem, TrashReport, TrashSide,
+};
+use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Profile {
@@ -51,6 +55,7 @@ impl Profile {
     /// Keep credentials out of view state, including its debug representation.
     pub fn summary(&self) -> io::Result<Summary> {
         let config = self.load()?;
+        let revision = config.revision().to_owned();
         let backup = config.backup.unwrap_or_default();
         let target = config.target;
         let endpoint = match (target.target_user, target.target_ip) {
@@ -61,7 +66,14 @@ impl Profile {
             _ => None,
         };
         Ok(Summary {
+            revision,
             local: config.source.working_dir.unwrap_or_else(|| ".".into()),
+            roots: config.source.path_list.unwrap_or_default(),
+            exclusions: config.handoff.exclude,
+            tracked_deletes: config.handoff.delete_policy == core::DeletePolicy::TrackedOnly,
+            retention: config.retention,
+            backup_retention: backup.retention.enabled.then_some(backup.retention),
+            remote_hash: format!("{:?}", target.remote_hash),
             endpoint,
             remote: target.target_working_dir,
             backup_source: backup.source,
@@ -72,15 +84,39 @@ impl Profile {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Summary {
+    // Pin every remote operation to the exact configuration reviewed, without
+    // retaining its contents or exposing a credential-derived digest in Debug.
+    revision: String,
     pub local: String,
+    pub roots: Vec<String>,
+    pub exclusions: Vec<String>,
+    pub tracked_deletes: bool,
+    pub retention: RetentionConfig,
+    pub backup_retention: Option<RetentionConfig>,
+    pub remote_hash: String,
     pub endpoint: Option<String>,
     pub remote: Option<String>,
     pub backup_source: Option<PathBuf>,
     pub backup_targets: Vec<PathBuf>,
     pub threads: Option<usize>,
     pub reflect_delete: bool,
+}
+
+impl Summary {
+    // Never apply a profile's pruning policy to an ad-hoc backup location.
+    pub fn backup_policy(
+        &self,
+        source: &std::path::Path,
+        targets: &[PathBuf],
+    ) -> Option<Box<RetentionConfig>> {
+        if self.backup_source.as_deref() == Some(source) && self.backup_targets == targets {
+            self.backup_retention.clone().map(Box::new)
+        } else {
+            None
+        }
+    }
 }
 
 pub enum Action {
@@ -95,6 +131,11 @@ pub enum Action {
         source: PathBuf,
         targets: Vec<PathBuf>,
         threads: Option<usize>,
+        retention: Option<Box<RetentionConfig>>,
+    },
+    Trash {
+        side: TrashSide,
+        action: TrashAction,
     },
     Restore {
         backup: PathBuf,
@@ -117,6 +158,13 @@ impl Action {
             Self::Sync { compare: false } => "Live sync",
             Self::Backup { .. } => "Backup",
             Self::Restore { .. } => "Restore",
+            Self::Trash { action, .. } => match action {
+                TrashAction::List | TrashAction::Status => "Trash status",
+                TrashAction::Restore(_) => "Trash restore",
+                TrashAction::Delete(_) => "Permanent delete",
+                TrashAction::Clean { dry_run: true } => "Cleanup preview",
+                TrashAction::CleanApproved(_) | TrashAction::Clean { dry_run: false } => "Clean trash",
+            },
         }
     }
 }
@@ -160,11 +208,45 @@ pub struct Progress {
     pub total: usize,
     pub file_bytes: u64,
     pub detail: Option<String>,
+    pub warnings: Arc<Vec<String>>,
+    file_sample: Option<(Instant, u64)>,
+    item_sample: Option<(Instant, usize)>,
 }
 
 impl Progress {
+    /// Per-file speed, excluding previous files, retries and other workers' bytes.
+    pub fn bytes_per_second(&self) -> Option<u64> {
+        let (start, bytes) = self.file_sample?;
+        let elapsed = start.elapsed().as_secs_f64();
+        (self.phase == "Copying" && elapsed >= 0.25 && self.file_bytes > bytes)
+            .then(|| ((self.file_bytes - bytes) as f64 / elapsed) as u64)
+    }
+
+    /// Item-based estimate: the byte events have no job-wide total.
+    pub fn remaining_seconds(&self) -> Option<u64> {
+        let (start, first) = self.item_sample?;
+        if self.completed <= first || self.completed >= self.total {
+            return None;
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        (elapsed >= 1.0).then(|| {
+            (elapsed * (self.total - self.completed) as f64 / (self.completed - first) as f64)
+                .ceil() as u64
+        })
+    }
+
     fn update(&mut self, event: Event<'_>) {
         match event {
+            Event::Warning { message } => {
+                if !self.warnings.iter().any(|seen| seen == message) {
+                    let warnings = Arc::make_mut(&mut self.warnings);
+                    if warnings.len() == 32 {
+                        warnings.remove(0);
+                    }
+                    warnings.push(message.to_owned());
+                }
+                return;
+            }
             Event::Connecting => self.phase = "Connecting",
             Event::Scanning => self.phase = "Scanning",
             Event::Comparing { local, .. } => {
@@ -183,6 +265,9 @@ impl Progress {
                 self.detail = Some(format!("{error} · retry in {}s", delay.as_secs()));
             }
             Event::Bytes { path, transferred } => {
+                if self.phase != "Copying" || self.path != path || transferred <= self.file_bytes {
+                    self.file_sample = Some((Instant::now(), transferred));
+                }
                 self.phase = "Copying";
                 if self.path != path {
                     self.path = path.to_owned();
@@ -194,6 +279,9 @@ impl Progress {
                 completed,
                 total,
             } => {
+                if self.item_sample.is_none() || self.total != total || self.completed > completed {
+                    self.item_sample = Some((Instant::now(), completed));
+                }
                 self.phase = "Processing";
                 self.path = path.to_owned();
                 self.completed = completed;
@@ -213,6 +301,9 @@ impl Progress {
             }
             _ => return,
         }
+        if !matches!(self.phase, "Processing" | "Copying") {
+            self.item_sample = None;
+        }
         if !matches!(self.phase, "Retrying" | "Queued for retry") {
             self.detail = None;
         }
@@ -220,6 +311,10 @@ impl Progress {
 }
 
 pub enum Outcome {
+    Trash {
+        report: Box<TrashReport>,
+        preview: bool,
+    },
     Completed(String),
     Cancelled,
     Failed(String),
@@ -233,7 +328,10 @@ pub struct Running {
 }
 
 impl Running {
-    pub fn start(profile: Profile, action: Action) -> io::Result<Self> {
+    pub fn start(profile: Profile, action: Action, approved: &Summary) -> io::Result<Self> {
+        let revision = approved.revision.clone();
+        let transfer = matches!(action, Action::Transfer { .. });
+        let endpoint = if transfer { approved.endpoint.clone() } else { None };
         let progress = Arc::new(Mutex::new(Progress {
             phase: "Starting",
             ..Progress::default()
@@ -272,12 +370,20 @@ impl Running {
                 *pending.lock().unwrap() = Some(Question::Approve {
                     direction,
                     local: local.to_owned(),
-                    remote: format!("{user}@{host}:{remote}"),
+                    remote: match &endpoint {
+                        Some(address) => format!("{address}  {remote}"),
+                        None => format!("{user}@{host}:{remote}"),
+                    },
                     changes,
                 });
             }
             event => latest.lock().unwrap().update(event),
         });
+        let job = if transfer {
+            job.with_config_revision(revision.clone())
+        } else {
+            job
+        };
         let token = job.clone();
         let worker = thread::Builder::new()
             .name("handrel-job".into())
@@ -297,7 +403,7 @@ impl Running {
                         }
                     }
                 };
-                match execute(&profile, action, &token, &request, &preview) {
+                match execute(&profile, &revision, action, &token, &request, &preview) {
                     Ok(outcome) => outcome,
                     // Sync also stops its listeners on failure; a stopped token alone
                     // does not mean the user cancelled the operation.
@@ -349,13 +455,66 @@ impl Drop for Running {
     }
 }
 
+fn choose_sync(
+    entries: &BTreeMap<PathBuf, core::Difference>,
+    ask: &impl Fn(Question) -> io::Result<Answer>,
+) -> io::Result<Choice> {
+    use core::Difference;
+    if entries.is_empty() {
+        return Ok(Choice::Skip);
+    }
+    let mut conflicts = String::new();
+    for (path, diff) in entries {
+        if *diff == Difference::TypeConflict {
+            // Don't allow a newline in a filename to masquerade as another entry.
+            let _ = writeln!(conflicts, "  {path:?}");
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "File/directory conflicts · comparison stopped before copying.\n\
+                 Back up both versions, then move or rename the conflicting file or directory \
+                 so the types match. Run Compare again.\n{conflicts}"
+            ),
+        ));
+    }
+    let differences = entries
+        .iter()
+        .map(|(path, diff)| {
+            let label = match diff {
+                Difference::Contents => "Modified",
+                Difference::SourceOnly => "Local only",
+                Difference::TargetOnly => "Remote only",
+                Difference::TypeConflict => unreachable!(),
+            };
+            format!("{label:12} {}", path.display())
+        })
+        .collect();
+    match ask(Question::Sync { differences })? {
+        Answer::Sync(choice) => Ok(choice),
+        _ => Err(io::Error::other("invalid sync decision")),
+    }
+}
+
 fn execute(
     profile: &Profile,
+    revision: &str,
     action: Action,
     job: &Job,
     ask: &impl Fn(Question) -> io::Result<Answer>,
     preview: &Mutex<Option<Question>>,
 ) -> io::Result<Outcome> {
+    let reviewed_config = || {
+        let config = profile.load()?;
+        if config.revision() != revision {
+            return Err(io::Error::other(
+                "Configuration changed. Press F5 and review the settings again.",
+            ));
+        }
+        Ok(config)
+    };
     match action {
         Action::Transfer { direction, wait } => {
             let path = profile.path()?;
@@ -405,37 +564,9 @@ fn execute(
             }
         }
         Action::Sync { compare } => {
-            let config = profile.load()?;
+            let config = reviewed_config()?;
             if compare {
-                core::remote_sync(
-                    config,
-                    job,
-                    Some(&mut |entries| {
-                        if entries.is_empty()
-                            || entries
-                                .values()
-                                .any(|diff| *diff == core::Difference::TypeConflict)
-                        {
-                            return Ok(Choice::Skip);
-                        }
-                        let differences = entries
-                            .iter()
-                            .map(|(path, diff)| {
-                                let label = match diff {
-                                    core::Difference::Contents => "Modified",
-                                    core::Difference::SourceOnly => "Local only",
-                                    core::Difference::TargetOnly => "Remote only",
-                                    core::Difference::TypeConflict => "Conflict",
-                                };
-                                format!("{label:12} {}", path.display())
-                            })
-                            .collect();
-                        match ask(Question::Sync { differences })? {
-                            Answer::Sync(choice) => Ok(choice),
-                            _ => Err(io::Error::other("invalid sync decision")),
-                        }
-                    }),
-                )?;
+                core::remote_sync(config, job, Some(&mut |entries| choose_sync(entries, ask)))?;
             } else {
                 core::remote_sync(config, job, None)?;
             }
@@ -443,15 +574,79 @@ fn execute(
                 return Ok(Outcome::Cancelled);
             }
         }
+        Action::Trash { side, action } => {
+            if matches!(action, TrashAction::Clean { dry_run: false }) {
+                return Err(io::Error::other("Preview the cleanup before approving it."));
+            }
+            let preview = matches!(action, TrashAction::Clean { dry_run: true });
+            let report = core::trash(&reviewed_config()?, side, action, job)?;
+            return Ok(Outcome::Trash {
+                report: Box::new(report),
+                preview,
+            });
+        }
         Action::Backup {
             source,
             targets,
             threads,
-        } => core::perform_backup(source, targets, threads, job)?,
+            retention,
+        } => match retention {
+            Some(policy) => {
+                core::perform_backup_with_retention(source, targets, threads, &policy, job)?
+            }
+            None => core::perform_backup(source, targets, threads, job)?,
+        },
         Action::Restore {
             backup,
             destination,
         } => core::perform_restore(backup, destination, job)?,
     }
     Ok(Outcome::Completed("Finished".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparison_reports_every_conflict_without_offering_overwrite() {
+        let entries = BTreeMap::from([
+            (PathBuf::from("nested/dir"), core::Difference::TypeConflict),
+            (PathBuf::from("different"), core::Difference::Contents),
+            (PathBuf::from("also\nconflicting"), core::Difference::TypeConflict),
+        ]);
+        let error = choose_sync(&entries, &|_| panic!("conflicts cannot be approved"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nested/dir"));
+        assert!(error.contains(r"also\nconflicting"));
+        assert!(!error.contains("different"));
+    }
+
+    #[test]
+    fn edited_backup_paths_never_inherit_automatic_pruning() {
+        let summary = Summary {
+            backup_source: Some("documents".into()),
+            backup_targets: vec!["daily".into()],
+            backup_retention: Some(RetentionConfig::default()),
+            ..Summary::default()
+        };
+        let source = summary.backup_source.as_deref().unwrap();
+        assert!(summary.backup_policy(source, &["other".into()]).is_none());
+        assert!(summary.backup_policy("other".as_ref(), &summary.backup_targets).is_none());
+    }
+
+    #[test]
+    fn warnings_survive_normal_progress_and_dont_change_retry_state() {
+        let mut progress = Progress::default();
+        progress.update(Event::Retrying {
+            error: &io::Error::other("unavailable"),
+            delay: Duration::from_secs(10),
+        });
+        progress.update(Event::Warning { message: "using SFTP" });
+        assert!(progress.detail.as_ref().unwrap().contains("unavailable"));
+        progress.update(Event::Watching);
+        assert_eq!(progress.warnings.as_slice(), ["using SFTP"]);
+        assert!(progress.detail.is_none());
+    }
 }

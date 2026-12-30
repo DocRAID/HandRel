@@ -49,6 +49,7 @@ pub(crate) fn run(
     roots: &[PathBuf],
     source: &SourceConfig,
     choose: &mut ChooseSync<'_>,
+    queue: &mut crate::sync_queue::ActionQueue,
 ) -> io::Result<BTreeMap<PathBuf, PathState>> {
     let job = remote.job();
     for root in roots {
@@ -60,20 +61,27 @@ pub(crate) fn run(
     }
     job.check()?;
     job.emit(crate::Event::Scanning);
-    let local = local_snapshot_filtered(roots, source.reflect_temporary_file, job, |_| Ok(false))?;
+    let mut local = local_snapshot_filtered(roots, source.reflect_temporary_file, job, |_| Ok(false))?;
     job.check()?;
     let mut target = remote.snapshot(roots)?;
     job.check()?;
     filter_snapshot(&mut target, roots, source.reflect_temporary_file);
     let differences = differences(&local, &target, job)?;
     let choice = initial_choice(&differences, job, choose)?;
+    // Only matching entries establish ownership. Never adopt a target-only
+    // path, even if the user skips the initial transfer.
+    crate::remote_sync::ensure_roots(queue.roots())?;
+    queue.compare(local.iter().filter(|(path, _)| !differences.contains_key(*path)))?;
     if differences.is_empty() {
         return Ok(local);
     }
     let (basis, preserved) = match choice {
         Choice::Source => (&local, Difference::TargetOnly),
         Choice::Target => (&target, Difference::SourceOnly),
-        Choice::Skip => return Ok(BTreeMap::new()),
+        Choice::Skip => {
+            local.retain(|path, _| !differences.contains_key(path));
+            return Ok(local);
+        }
     };
     let changes = differences.iter().filter(|(_, kind)| **kind != preserved);
     let total = changes.clone().count();
@@ -103,6 +111,7 @@ pub(crate) fn run(
                 }
             }
         }
+        queue.track(path.clone(), state.clone())?;
         job.emit(crate::Event::Progress {
             path,
             completed: index + 1,

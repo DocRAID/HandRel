@@ -4,6 +4,78 @@ use std::time::{Duration, Instant};
 use support::Lab;
 
 #[test]
+#[ignore = "requires ordinary-user OpenSSH with native SHA-256 and SFTP"]
+fn remote_trash_survives_restarts_and_never_overwrites_a_recreated_file() {
+    let mut lab = Lab::new();
+    let config = lab.root.join("config.toml");
+    let text = fs::read_to_string(&config).unwrap().replace("[target]", "[target]\nremote_hash = 'required'");
+    fs::write(&config, &text).unwrap();
+    let name = "기록 ' $value.txt";
+    let local = lab.root.join("local").join(name);
+    let remote = lab.root.join("remote").join(name);
+    fs::write(&local, b"original").unwrap();
+    lab.approve("handoff");
+    fs::remove_file(&local).unwrap();
+    let (code, result) = lab.cli(&["handoff"]);
+    assert_eq!(code, 0, "{result}; {}", lab.logs());
+    assert!(!remote.exists());
+    let (code, list) = lab.cli(&["trash", "list"]);
+    assert_eq!(code, 0, "{list}; {}", lab.logs());
+    let item = &list["data"]["items"][0];
+    assert_eq!(item["path"], name);
+    assert_eq!(item["eligible"], false);
+    let id = item["id"].as_str().unwrap();
+    assert_ne!(lab.cli(&["trash", "delete", id, "--yes"]).0, 0);
+    fs::write(&remote, b"independent").unwrap();
+    assert_ne!(lab.cli(&["trash", "restore", id]).0, 0);
+    assert_eq!(fs::read(&remote).unwrap(), b"independent");
+    fs::remove_file(&remote).unwrap();
+    assert_eq!(lab.cli(&["trash", "restore", id]).0, 0, "{}", lab.logs());
+    assert_eq!(fs::read(&remote).unwrap(), b"original");
+    assert_eq!(lab.cli(&["trash", "status"]).1["data"]["bytes"], 0);
+}
+
+#[test]
+#[ignore = "requires ordinary-user OpenSSH with SFTP"]
+fn pull_cleanup_respects_source_loss_tamper_and_reappearing_paths() {
+    let mut lab = Lab::new();
+    let config = lab.root.join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("[target]", "[target]\nremote_hash = 'sftp'")).unwrap();
+    let source = lab.root.join("remote");
+    for name in ["restored", "altered", "expired"] {
+        fs::write(source.join(name), name).unwrap();
+    }
+    lab.approve("pull");
+    for name in ["restored", "altered", "expired"] { fs::remove_file(source.join(name)).unwrap(); }
+    let (code, result) = lab.cli(&["pull"]);
+    assert_eq!(code, 0, "{result}; {}", lab.logs());
+    let (code, result) = lab.cli(&["trash", "--local", "list"]);
+    assert_eq!(code, 0, "{result}; {}", lab.logs());
+    let items = result["data"]["items"].as_array().unwrap();
+    let id = |path: &str| items.iter().find(|i| i["path"] == path).unwrap()["id"].as_str().unwrap();
+    let dir = fs::read_dir(lab.root.join("local/.handrel-retention")).unwrap().next().unwrap().unwrap().path();
+    let blob = |name: &str| dir.join(format!("{}.data", id(name)));
+    fs::write(&config, format!("{}\n[retention]\npolicy='time'\nretention_time='0s'\n", fs::read_to_string(&config).unwrap())).unwrap();
+    let offline = lab.root.join("offline");
+    fs::rename(&source, &offline).unwrap();
+    assert_ne!(lab.cli(&["trash", "--local", "clean"]).0, 0);
+    assert!(blob("expired").exists());
+    fs::rename(&offline, &source).unwrap();
+    fs::write(source.join("restored"), b"again").unwrap();
+    fs::write(blob("altered"), b"modified in vault").unwrap();
+    let (code, preview) = lab.cli(&["trash", "--local", "clean", "--dry-run"]);
+    assert_eq!(code, 0, "{preview}; {}", lab.logs());
+    assert_eq!(preview["data"]["affected"], serde_json::json!([id("expired")]));
+    assert!(blob("expired").exists());
+    let (code, cleaned) = lab.cli(&["trash", "--local", "clean"]);
+    assert_eq!(code, 0, "{cleaned}; {}", lab.logs());
+    assert!(!blob("expired").exists());
+    assert_eq!(fs::read(blob("altered")).unwrap(), b"modified in vault");
+    assert_eq!(fs::read(blob("restored")).unwrap(), b"restored");
+}
+
+#[test]
 #[ignore = "requires local OpenSSH; tests the core without terminal I/O"]
 fn core_cancellation_during_upload_preserves_destination_and_allows_resume() {
     use handrel_core::{run_transfer, Direction, Event, Job, TransferOptions, TransferState};

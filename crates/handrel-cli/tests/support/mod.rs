@@ -72,6 +72,11 @@ allow_protected_paths = true
     }
     #[cfg(unix)]
     pub fn restrict_shutdown_commands(&self) {
+        // The forced command accepts only SFTP and uname. Keep this fixture's audit
+        // log specific to shutdown requests, not attempts to negotiate remote hashing.
+        let config = self.root.join("config.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(config, text.replace("[target]", "[target]\nremote_hash = 'sftp'")).unwrap();
         use std::os::unix::fs::PermissionsExt;
         let sshd = executable("sshd");
         let prefix = sshd.parent().unwrap().parent().unwrap();

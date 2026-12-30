@@ -1,13 +1,19 @@
+mod remote_hash;
+
 use crate::configure::Config;
+use crate::full_sync::local_state;
 use crate::{Event, Job};
 use log::info;
+use remote_hash::{check_file, windows_server};
 use sha2::{Digest, Sha256};
-use ssh2::{OpenFlags, OpenType, Session, Sftp};
+use ssh2::{FileStat, OpenFlags, OpenType, Session, Sftp};
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
+use std::io::Seek;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
-use std::{env, fs, io, thread};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{env, fs, io};
 
 static UPLOAD_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -17,11 +23,10 @@ pub(crate) fn calculate_hash(path: &Path, job: &Job) -> io::Result<String> {
     let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "hash path has no filename"))?;
     let mut options = cap_std::fs::OpenOptions::new();
     options.read(true);
-    let file = crate::storage::open_file_nofollow(&parent, name, &options)?;
+    let mut file = crate::storage::open_file_nofollow(&parent, name, &options)?;
     let before = file.metadata()?;
-    let mut reader = io::BufReader::with_capacity(64 * 1024, file);
-    let hash = hash_reader(&mut reader, job)?;
-    let after = reader.get_ref().metadata()?;
+    let hash = hash_reader(&mut file, job)?;
+    let after = file.metadata()?;
     if before.len() != after.len() || before.modified()? != after.modified()? {
         return Err(crate::handoff::failure(4, format!("file changed while hashing: {}", path.display())));
     }
@@ -57,9 +62,30 @@ pub enum PathState {
     File(String),
 }
 
+struct RemoteFile<'a>(&'a Session, &'a mut ssh2::File);
+
+impl io::Read for RemoteFile<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        io::Read::read(self.1, buffer).map_err(|error| crate::ssh::stream_error(self.0, error))
+    }
+}
+
+impl io::Write for RemoteFile<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        io::Write::write(self.1, buffer).map_err(|error| crate::ssh::stream_error(self.0, error))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::Write::flush(self.1).map_err(|error| crate::ssh::stream_error(self.0, error))
+    }
+}
+
 pub struct RemoteSync {
     job: Job,
+    sftp_channel: OnceCell<Sftp>,
     session: Option<Session>,
+    hash_method: Cell<Option<remote_hash::Method>>,
+    pub(crate) space_unsupported: Cell<bool>,
     config: Config,
     #[cfg(test)]
     test_connection: Option<(std::net::SocketAddr, PathBuf)>,
@@ -68,10 +94,15 @@ pub struct RemoteSync {
 impl RemoteSync {
     pub fn job(&self) -> &Job { &self.job }
 
+    pub(crate) fn config(&self) -> &Config { &self.config }
+
     pub fn new(config: Config, job: Job) -> Self {
         Self {
             job,
+            sftp_channel: OnceCell::new(),
             session: None,
+            hash_method: Cell::new(None),
+            space_unsupported: Cell::new(false),
             config,
             #[cfg(test)]
             test_connection: None,
@@ -94,19 +125,18 @@ impl RemoteSync {
         self.session.is_some()
     }
 
-    fn ensure_connected(&self) -> io::Result<()> {
+    pub(crate) fn session(&self) -> io::Result<&Session> {
         self.job.check()?;
-        if self.is_connected() {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "SSH session is not connected",
-            ))
-        }
+        self.session.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "SSH session is not connected")
+        })
     }
 
     pub fn connect(&mut self) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        self.sftp_channel.take();
+        self.session = None;
+        self.hash_method.set(None);
+        self.space_unsupported.set(false);
         self.job.emit(Event::Connecting);
         self.job.check()?;
         let target_config = &self.config.target;
@@ -140,35 +170,8 @@ impl RemoteSync {
         Ok(())
     }
 
-    pub fn validate_path_access(&self) -> io::Result<()> {
-        let root = required_str(
-            &self.config.target.target_working_dir,
-            "Target working directory",
-        )
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
-        let sftp = self.sftp()?;
-        sftp_mkdir_all(&sftp, root)?;
-        let stat = sftp.stat(Path::new(root)).map_err(ssh_io)?;
-        if !stat.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("remote path is not a directory: {root}"),
-            ));
-        }
-        info!("remote working dir ready: {root}");
-        Ok(())
-    }
-
     pub fn remote_path(&self, local: &Path) -> io::Result<String> {
-        let source_root = PathBuf::from(
-            self.config
-                .source
-                .working_dir
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("."),
-        );
+        let source_root = self.config.work_root()?;
         let remote_root = required_str(
             &self.config.target.target_working_dir,
             "Target working directory",
@@ -178,98 +181,114 @@ impl RemoteSync {
     }
 
     pub fn create_remote_dir(&self, local: &Path) -> io::Result<()> {
-        self.ensure_connected()?;
         let remote = self.remote_path(local)?;
         let sftp = self.sftp()?;
-        sftp_mkdir_all(&sftp, &remote)
+        sftp_mkdir_all(sftp, &remote)
     }
 
-    pub fn upload_file(&self, local: &Path) -> io::Result<()> {
-        self.upload_file_inner(local, None, None, None)
+    #[cfg(test)]
+    pub(crate) fn upload_file(&self, local: &Path) -> io::Result<()> {
+        let hash = calculate_hash(local, &self.job)?;
+        self.upload_file_verified(local, &hash, None)
     }
 
     pub(crate) fn upload_file_verified(&self, local: &Path, expected_hash: &str, expected_target: Option<&PathState>) -> io::Result<()> {
-        let local = validate_local_path(local)?;
-        self.upload_file_inner(&local, Some(expected_hash), expected_target, None)
+        self.upload_file_inner(local, expected_hash, expected_target, None)
     }
 
     pub(crate) fn upload_file_staged(&self, local: &Path, hash: &str, old: Option<&PathState>, token: &str) -> io::Result<()> {
-        let local = validate_local_path(local)?;
-        self.upload_file_inner(&local, Some(hash), old, Some(token))
+        self.upload_file_inner(local, hash, old, Some(token))
     }
 
-    fn upload_file_inner(&self, local: &Path, expected_hash: Option<&str>, expected_target: Option<&PathState>, token: Option<&str>) -> io::Result<()> {
-        self.ensure_connected()?;
-        if expected_hash.is_none() {
-            wait_until_stable(local, Duration::from_secs(1))?;
-        }
-        let remote = self.remote_path(local)?;
+    fn upload_file_inner(&self, local: &Path, expected_hash: &str, expected_target: Option<&PathState>, token: Option<&str>) -> io::Result<()> {
+        let session = self.session()?;
+        let local = validate_local_path(local)?;
+        let remote = self.remote_path(&local)?;
         let sftp = self.sftp()?;
-        if expected_hash.is_some() {
-            validate_remote_parents(&sftp, &remote)?;
-            if remote_state(&sftp, &remote, &self.job)?.as_ref() != expected_target {
-                return Err(crate::handoff::failure(3, "remote destination changed since initial comparison"));
-            }
-        }
-        if let Some(parent) = parent_unix(&remote) {
-            sftp_mkdir_all(&sftp, &parent)?;
+        validate_remote_parents(sftp, &remote)?;
+        if expected_target == Some(&PathState::Directory)
+            || self.remote_state(sftp, &remote)?.as_ref() != expected_target
+        {
+            return Err(crate::handoff::failure(3, "remote destination changed since initial comparison"));
         }
         let parent = crate::storage::open_directory(local.parent().ok_or_else(|| io::Error::other("upload has no parent"))?)?;
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true);
-        let mut src = crate::storage::open_file_nofollow(&parent, local.file_name().ok_or_else(|| io::Error::other("upload has no filename"))?, &options)?;
-        let temporary = if let Some(token) = token {
-            let temporary = format!("{}/.handrel-transfer-{token}.tmp", parent_unix(&remote).unwrap_or_default());
-            match sftp.lstat(Path::new(&temporary)) {
-                Ok(metadata) if metadata.is_file() => sftp.unlink(Path::new(&temporary)).map_err(ssh_io)?,
-                Ok(_) => return Err(crate::handoff::failure(3, "owned upload staging path became a symlink or special file")),
-                Err(error) if error.code() == ssh2::ErrorCode::SFTP(2) => {}
-                Err(error) => return Err(ssh_io(error)),
-            }
-            temporary
-        } else {
-            format!("{remote}.handrel-{}-{}.tmp", std::process::id(), UPLOAD_ID.fetch_add(1, Ordering::Relaxed))
+        let name = local.file_name().ok_or_else(|| io::Error::other("upload has no filename"))?;
+        let mut src = crate::storage::open_file_nofollow(&parent, name, &options)?.into_std();
+        let before = src.metadata()?;
+        let mtime = sftp_time(before.modified()?)?;
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            before.permissions().mode()
         };
-        let mut dst = sftp
-            .open_mode(
-                Path::new(&temporary),
-                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
-                0o600,
-                OpenType::File,
-            )
-            .map_err(ssh_io)?;
+        #[cfg(not(unix))]
+        let mode = if expected_target.is_some() {
+            sftp.lstat(Path::new(&remote)).map_err(ssh_io)?.perm.unwrap_or(0)
+        } else { 0 };
+        // A new target has not yet needed a remote hash. Check that the
+        // configured verifier is available before any space-driven eviction.
+        self.hash_method()?;
+        let remote_parent = parent_unix(&remote).ok_or_else(|| io::Error::other("remote upload has no parent"))?;
+        sftp_mkdir_all(sftp, &remote_parent)?;
+        let temporary = match token {
+            Some(token) => format!("{}/{}", remote_parent.trim_end_matches('/'), staging_name(token)?),
+            None => format!("{remote}.handrel-{}-{}.tmp", std::process::id(), UPLOAD_ID.fetch_add(1, Ordering::Relaxed)),
+        };
+        match sftp.lstat(Path::new(&temporary)) {
+            Ok(metadata) if token.is_some() && metadata.is_file() && temporary != remote => {
+                sftp.unlink(Path::new(&temporary)).map_err(ssh_io)?;
+            }
+            Ok(_) => return Err(crate::handoff::failure(3, "upload staging path already exists or is unsafe")),
+            Err(error) if error.code() == ssh2::ErrorCode::SFTP(2) => {}
+            Err(error) => return Err(ssh_io(error)),
+        }
+        // Recheck the source digest only if a purge is actually necessary,
+        // after removing the old stage so it cannot inflate the shortfall.
+        crate::retention::ensure_space(self, false, &local, before.len(), || {
+            if hash_reader(&mut src, &self.job)? != expected_hash {
+                return Err(crate::handoff::failure(4, "upload source changed before space check"));
+            }
+            src.rewind()
+        })?;
+        self.job.check()?;
+        let mut dst = sftp.open_mode(
+            Path::new(&temporary),
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
+            0o600,
+            OpenType::File,
+        ).map_err(ssh_io)?;
         let result = (|| {
-            copy_interruptibly(&mut src, &mut dst, &self.job, Some(local))?;
+            copy_interruptibly(&mut src, &mut RemoteFile(session, &mut dst), &self.job, Some(&local))?;
+            let after = src.metadata()?;
+            if before.len() != after.len() || before.modified()? != after.modified()? || before.permissions() != after.permissions() {
+                return Err(crate::handoff::failure(4, "source file changed during upload"));
+            }
+            dst.setstat(FileStat {
+                size: None, uid: None, gid: None,
+                perm: (!windows_server(session)).then_some(private_mode(mode)),
+                atime: Some(mtime), mtime: Some(mtime),
+            }).map_err(ssh_io)?;
             dst.fsync().map_err(ssh_io)?;
             dst.close().map_err(ssh_io)?;
-            if let Some(expected) = expected_hash {
-                if hash_remote_file(&sftp, &temporary, &self.job)? != expected {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "uploaded temporary file failed SHA-256 verification",
-                    ));
-                }
-                validate_remote_parents(&sftp, &remote)?;
-                if remote_state(&sftp, &remote, &self.job)?.as_ref() != expected_target {
-                    return Err(crate::handoff::failure(3, "remote destination changed during upload"));
-                }
+            validate_remote_parents(sftp, &remote)?;
+            let stage = sftp.lstat(Path::new(&temporary)).map_err(ssh_io)?;
+            if stage.size != Some(before.len()) || stage.mtime != Some(mtime)
+                || (!windows_server(session) && stage.perm.map(|p| p & 0o7777) != Some(private_mode(mode)))
+                || self.hash_checked(sftp, &temporary, &stage)? != expected_hash
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "uploaded temporary file failed metadata or SHA-256 verification"));
+            }
+            if self.remote_state(sftp, &remote)?.as_ref() != expected_target {
+                return Err(crate::handoff::failure(3, "remote destination changed during upload"));
             }
             self.job.check()?;
-            let publish_new = || sftp.rename(
-                Path::new(&temporary), Path::new(&remote), Some(ssh2::RenameFlags::empty()),
-            ).map_err(ssh_io);
-            if expected_hash.is_some() && expected_target.is_none() {
-                return publish_new();
+            if expected_target.is_none() {
+                sftp.rename(Path::new(&temporary), Path::new(&remote), Some(ssh2::RenameFlags::empty())).map_err(ssh_io)
+            } else {
+                crate::ssh::posix_rename(session, &temporary, &remote)
             }
-            let result = crate::ssh::posix_rename(self.session.as_ref().unwrap(), &temporary, &remote);
-            // A plain SFTP rename is safe only for a new name, never as delete-and-replace.
-            if expected_hash.is_none()
-                && matches!(&result, Err(error) if error.kind() == io::ErrorKind::Unsupported)
-                && matches!(sftp.lstat(Path::new(&remote)), Err(error) if error.code() == ssh2::ErrorCode::SFTP(2))
-            {
-                return publish_new();
-            }
-            result
         })();
         if result.is_err() {
             drop(dst);
@@ -280,11 +299,27 @@ impl RemoteSync {
         result
     }
 
+    fn remote_state(&self, sftp: &Sftp, path: &str) -> io::Result<Option<PathState>> {
+        self.job.check()?;
+        match sftp.lstat(Path::new(path)) {
+            Ok(metadata) if metadata.is_dir() => Ok(Some(PathState::Directory)),
+            Ok(metadata) if metadata.is_file() => {
+                self.hash_checked(sftp, path, &metadata).map(|hash| Some(PathState::File(hash)))
+            }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("remote symlinks and special files are unsupported: {path}"),
+            )),
+            Err(err) if err.code() == ssh2::ErrorCode::SFTP(2) => Ok(None),
+            Err(err) => Err(ssh_io(err)),
+        }
+    }
+
     pub(crate) fn path_state(&self, local: &Path) -> io::Result<Option<PathState>> {
         let remote = self.remote_path(local)?;
         let sftp = self.sftp()?;
-        validate_remote_parents(&sftp, &remote)?;
-        remote_state(&sftp, &remote, &self.job)
+        validate_remote_parents(sftp, &remote)?;
+        self.remote_state(sftp, &remote)
     }
 
     pub(crate) fn snapshot(&self, roots: &[PathBuf]) -> io::Result<BTreeMap<PathBuf, PathState>> {
@@ -302,7 +337,7 @@ impl RemoteSync {
             .collect::<io::Result<Vec<_>>>()?;
         while let Some(local) = pending.pop() {
             self.job.check()?;
-            if excluded(&local)? { continue; }
+            if crate::retention::reserved(&local) || excluded(&local)? { continue; }
             if entries.contains_key(&local)
                 || local.ancestors().any(|path| {
                     crate::sync_queue::is_internal_path(path)
@@ -313,8 +348,8 @@ impl RemoteSync {
                 continue;
             }
             let remote = self.remote_path(&local)?;
-            validate_remote_parents(&sftp, &remote)?;
-            let Some(state) = remote_state(&sftp, &remote, &self.job)? else {
+            validate_remote_parents(sftp, &remote)?;
+            let Some(state) = self.remote_state(sftp, &remote)? else {
                 continue;
             };
             if state == PathState::Directory {
@@ -351,148 +386,100 @@ impl RemoteSync {
     }
 
     fn download_file_inner(&self, local: &Path, expected_hash: &str, expected_local: Option<&PathState>, token: Option<&str>) -> io::Result<()> {
-        let local = validate_local_path(local)?;
+        let session = self.session()?;
+        let local = normalize_abs(local)?;
         let remote = self.remote_path(&local)?;
         let sftp = self.sftp()?;
-        validate_remote_parents(&sftp, &remote)?;
-        if local_state(&local, &self.job)?.as_ref() != expected_local {
+        validate_remote_parents(sftp, &remote)?;
+        if expected_local == Some(&PathState::Directory)
+            || local_state(&local, &self.job)?.as_ref() != expected_local
+        {
             return Err(crate::handoff::failure(3, "local destination changed since initial comparison"));
         }
-        if expected_local == Some(&PathState::Directory) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot replace a local directory with a file",
-            ));
+        let before = sftp.lstat(Path::new(&remote)).map_err(ssh_io)?;
+        if !before.is_file() {
+            return Err(crate::handoff::failure(3, "download source is not a regular file"));
         }
+        let size = before.size.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "SFTP file size missing"))?;
+        let modified = before.mtime.and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "SFTP file modification time missing or invalid"))?;
+        let mut source = sftp.open(Path::new(&remote)).map_err(ssh_io)?;
+        let opened = remote_hash::opened_file(&mut source, &before, &remote)?;
         let parent = local.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "download path has no parent")
         })?;
+        let name = local.file_name().ok_or_else(|| io::Error::other("download has no filename"))?;
         crate::platform::create_dir_all(parent)?;
-        let temporary = parent.join(if let Some(token) = token {
-            format!(".handrel-transfer-{token}.tmp")
-        } else {
-            format!(".handrel-download-{}-{}.tmp", std::process::id(), UPLOAD_ID.fetch_add(1, Ordering::Relaxed))
-        });
-        if token.is_some() {
-            match fs::symlink_metadata(&temporary) {
-                Ok(metadata) => {
-                    crate::platform::validate_file_type(&metadata)?;
-                    if !metadata.is_file() { return Err(crate::handoff::failure(3, "owned download staging path is not a regular file")); }
-                    fs::remove_file(&temporary)?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+        let directory = crate::storage::open_directory(parent)?;
+        let stage = match token {
+            Some(token) => staging_name(token)?,
+            None => format!(".handrel-download-{}-{}.tmp", std::process::id(), UPLOAD_ID.fetch_add(1, Ordering::Relaxed)),
+        };
+        let temporary = parent.join(&stage);
+        match fs::symlink_metadata(&temporary) {
+            Ok(metadata) if token.is_some() && metadata.is_file() && temporary != local => {
+                crate::platform::validate_file_type(&metadata)?;
+                directory.remove_file(&stage)?;
             }
+            Ok(_) => return Err(crate::handoff::failure(3, "download staging path already exists or is unsafe")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
-        let mut options = fs::OpenOptions::new();
+        crate::retention::ensure_space(self, true, &local, size, || {
+            if self.hash_checked(sftp, &remote, &before)? != expected_hash {
+                return Err(crate::handoff::failure(4, "download source changed before space check"));
+            }
+            Ok(())
+        })?;
+        self.job.check()?;
+        let mut options = cap_std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
+            use cap_std::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let destination = options.open(&temporary)?;
+        let destination = crate::storage::open_file_nofollow(&directory, stage.as_ref(), &options)?.into_std();
         let result = (|| {
             let mut destination = destination;
-            let mut source = sftp.open(Path::new(&remote)).map_err(ssh_io)?;
-            copy_interruptibly(&mut source, &mut destination, &self.job, Some(&local))?;
-            if let Ok(metadata) = fs::metadata(&local) {
-                destination.set_permissions(metadata.permissions())?;
+            copy_interruptibly(&mut RemoteFile(session, &mut source), &mut destination, &self.job, Some(&local))?;
+            remote_hash::check_handle(&opened, &source.stat().map_err(ssh_io)?, &remote)?;
+            source.close().map_err(ssh_io)?;
+            check_file(&before, &sftp.lstat(Path::new(&remote)).map_err(ssh_io)?, &remote)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if !windows_server(session) {
+                    before.perm.unwrap_or(0)
+                } else if expected_local.is_some() {
+                    fs::symlink_metadata(&local)?.permissions().mode()
+                } else { 0 };
+                destination.set_permissions(fs::Permissions::from_mode(private_mode(mode)))?;
             }
+            destination.set_modified(modified)?;
             destination.sync_all()?;
             drop(destination);
             if calculate_hash(&temporary, &self.job)? != expected_hash {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "downloaded temporary file failed SHA-256 verification",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "downloaded temporary file failed SHA-256 verification"));
             }
-            validate_local_path(&local)?;
             if local_state(&local, &self.job)?.as_ref() != expected_local {
                 return Err(crate::handoff::failure(3, "local destination changed during download"));
             }
             self.job.check()?;
             if expected_local.is_none() {
-                let directory = crate::storage::open_directory(parent)?;
-                crate::storage::publish_new_entry(&directory, temporary.file_name().unwrap(), &directory, local.file_name().unwrap()).map_err(io::Error::from)
+                crate::storage::publish_new_entry(&directory, stage.as_ref(), &directory, name)
             } else {
-                crate::storage::publish_file(&temporary, &local).map_err(io::Error::from)
-            }
+                crate::storage::publish_entry(&directory, stage.as_ref(), &directory, name)
+            }.map_err(io::Error::from)
         })();
         if result.is_err() {
-            if let Err(err) = fs::remove_file(&temporary) {
+            if let Err(err) = directory.remove_file(&stage) {
                 if err.kind() != io::ErrorKind::NotFound {
-                    log::warn!(
-                        "cannot remove temporary download {}: {err}",
-                        temporary.display()
-                    );
+                    log::warn!("cannot remove temporary download {}: {err}", temporary.display());
                 }
             }
         }
         result
-    }
-
-    pub fn remove_remote(&self, local: &Path) -> io::Result<()> {
-        self.ensure_connected()?;
-        let remote = self.remote_path(local)?;
-        let sftp = self.sftp()?;
-        remove_remote_path(&sftp, &remote, &self.job)
-    }
-
-    pub fn rename_remote(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.ensure_connected()?;
-        let src = self.remote_path(from)?;
-        let dst = self.remote_path(to)?;
-        let sftp = self.sftp()?;
-        if let Some(parent) = parent_unix(&dst) {
-            sftp_mkdir_all(&sftp, &parent)?;
-        }
-        match sftp.rename(Path::new(&src), Path::new(&dst), None) {
-            Ok(()) => Ok(()),
-            Err(_) if to.is_file() => {
-                self.upload_file(to)?;
-                remove_remote_path(&sftp, &src, &self.job)?;
-                Ok(())
-            }
-            Err(_) if matches!(sftp.lstat(Path::new(&src)), Err(err) if err.code() == ssh2::ErrorCode::SFTP(2)) => {
-                match fs::metadata(to) {
-                    Ok(metadata) if metadata.is_dir() => {
-                        for entry in walkdir::WalkDir::new(to) {
-                            let entry = entry.map_err(io::Error::other)?;
-                            if entry.file_type().is_dir() {
-                                self.create_remote_dir(entry.path())?;
-                            } else if entry.file_type().is_file() {
-                                self.upload_file(entry.path())?;
-                            } else {
-                                return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot replay a directory containing symlinks or special files"));
-                            }
-                        }
-                        Ok(())
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(err) => Err(err),
-                    Ok(_) => Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "unsupported rename destination",
-                    )),
-                }
-            }
-            Err(err) => Err(ssh_io(err)),
-        }
-    }
-
-    pub(crate) fn remove_verified(&self, local: &Path, expected: &PathState) -> io::Result<()> {
-        let path = self.remote_path(local)?;
-        let sftp = self.sftp()?;
-        validate_remote_parents(&sftp, &path)?;
-        if remote_state(&sftp, &path, &self.job)?.as_ref() != Some(expected) {
-            return Err(crate::handoff::failure(3, format!("remote deletion destination changed: {path}")));
-        }
-        // Never recursively remove a directory: excluded or untracked children must survive.
-        match expected {
-            PathState::Directory => sftp.rmdir(Path::new(&path)).map_err(ssh_io),
-            PathState::File(_) => sftp.unlink(Path::new(&path)).map_err(ssh_io),
-        }
     }
 
     pub(crate) fn shutdown_platform(&self) -> io::Result<&'static str> {
@@ -505,7 +492,7 @@ impl RemoteSync {
 
     fn exec_fixed(&self, command: &str) -> io::Result<String> {
         use io::Read;
-        let mut channel = self.session.as_ref().ok_or_else(|| io::Error::other("SSH disconnected"))?.channel_session().map_err(ssh_io)?;
+        let mut channel = self.session()?.channel_session().map_err(ssh_io)?;
         channel.exec(command).map_err(ssh_io)?;
         let mut output = String::new();
         channel.read_to_string(&mut output)?;
@@ -518,15 +505,11 @@ impl RemoteSync {
         Ok(output)
     }
 
-    fn sftp(&self) -> io::Result<Sftp> {
-        self.job.check()?;
-        self.session
-            .as_ref()
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotConnected, "SSH session is not connected")
-            })?
-            .sftp()
-            .map_err(ssh_io)
+    pub(crate) fn sftp(&self) -> io::Result<&Sftp> {
+        let session = self.session()?;
+        if let Some(channel) = self.sftp_channel.get() { return Ok(channel); }
+        let channel = session.sftp().map_err(ssh_io)?;
+        Ok(self.sftp_channel.get_or_init(|| channel))
     }
 }
 
@@ -541,14 +524,33 @@ fn required_str<'a>(
     }
 }
 
-fn ssh_io(err: ssh2::Error) -> io::Error {
+pub(crate) fn ssh_io(err: ssh2::Error) -> io::Error {
     let kind = match err.code() {
-        ssh2::ErrorCode::Session(-7 | -13 | -30 | -43) => io::ErrorKind::ConnectionAborted,
-        ssh2::ErrorCode::Session(-9 | -37) => io::ErrorKind::TimedOut,
+        ssh2::ErrorCode::SFTP(2 | 10) => io::ErrorKind::NotFound,
         ssh2::ErrorCode::SFTP(3) => io::ErrorKind::PermissionDenied,
-        _ => io::ErrorKind::Other,
+        ssh2::ErrorCode::SFTP(8) => io::ErrorKind::Unsupported,
+        ssh2::ErrorCode::SFTP(11) => io::ErrorKind::AlreadyExists,
+        code => crate::ssh::transport_kind(code).unwrap_or(io::ErrorKind::Other),
     };
     io::Error::new(kind, err)
+}
+
+fn staging_name(token: &str) -> io::Result<String> {
+    if !crate::handoff::is_digest(token) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid transfer staging token"));
+    }
+    Ok(format!(".handrel-transfer-{token}.tmp"))
+}
+
+// SFTP v3 timestamps are unsigned 32-bit seconds. Never silently wrap a date.
+fn sftp_time(time: SystemTime) -> io::Result<u64> {
+    time.duration_since(UNIX_EPOCH).ok().map(|elapsed| elapsed.as_secs())
+        .filter(|seconds| *seconds <= u32::MAX as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "file mtime outside SFTP v3 range"))
+}
+
+fn private_mode(mode: u32) -> u32 {
+    0o600 | (mode & 0o100)
 }
 
 pub(crate) fn validate_local_path(path: &Path) -> io::Result<PathBuf> {
@@ -565,45 +567,7 @@ pub(crate) fn validate_local_path(path: &Path) -> io::Result<PathBuf> {
     Ok(absolute)
 }
 
-fn local_state(path: &Path, job: &Job) -> io::Result<Option<PathState>> {
-    validate_local_path(path)?;
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Ok(Some(PathState::Directory)),
-        Ok(_) => calculate_hash(path, job).map(|hash| Some(PathState::File(hash))),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-fn hash_remote_file(sftp: &Sftp, path: &str, job: &Job) -> io::Result<String> {
-    let mut file = sftp.open(Path::new(path)).map_err(ssh_io)?;
-    let before = file.stat().map_err(ssh_io)?;
-    let mut hash = Sha256::new();
-    copy_interruptibly(&mut file, &mut hash, job, None)?;
-    let after = file.stat().map_err(ssh_io)?;
-    if (before.size, before.mtime) != (after.size, after.mtime) {
-        return Err(crate::handoff::failure(4, format!("remote file changed while hashing: {path}")));
-    }
-    Ok(format!("{:x}", hash.finalize()))
-}
-
-fn remote_state(sftp: &Sftp, path: &str, job: &Job) -> io::Result<Option<PathState>> {
-    job.check()?;
-    match sftp.lstat(Path::new(path)) {
-        Ok(metadata) if metadata.is_dir() => Ok(Some(PathState::Directory)),
-        Ok(metadata) if metadata.is_file() => {
-            hash_remote_file(sftp, path, job).map(|hash| Some(PathState::File(hash)))
-        }
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("remote symlinks and special files are unsupported: {path}"),
-        )),
-        Err(err) if err.code() == ssh2::ErrorCode::SFTP(2) => Ok(None),
-        Err(err) => Err(ssh_io(err)),
-    }
-}
-
-fn validate_remote_parents(sftp: &Sftp, path: &str) -> io::Result<()> {
+pub(crate) fn validate_remote_parents(sftp: &Sftp, path: &str) -> io::Result<()> {
     let mut current = String::new();
     let parent = parent_unix(path).unwrap_or_default();
     for part in parent.split('/') {
@@ -636,25 +600,6 @@ fn validate_remote_parents(sftp: &Sftp, path: &str) -> io::Result<()> {
 }
 
 
-fn wait_until_stable(path: &Path, max: Duration) -> io::Result<()> {
-    let start = Instant::now();
-    let mut last = fs::metadata(path)?;
-    loop {
-        thread::sleep(Duration::from_millis(80));
-        let meta = match fs::metadata(path) {
-            Ok(meta) => meta,
-            Err(err) => return Err(err),
-        };
-        if meta.len() == last.len() && meta.modified().ok() == last.modified().ok() {
-            return Ok(());
-        }
-        if start.elapsed() >= max {
-            return Ok(());
-        }
-        last = meta;
-    }
-}
-
 pub(crate) fn normalize_abs(path: &Path) -> io::Result<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -680,7 +625,7 @@ pub(crate) fn normalize_abs(path: &Path) -> io::Result<PathBuf> {
 // Compare only the volume prefixes specially; never canonicalize a deleted file or
 // follow symlinks to make an outside path appear to be inside the configured root.
 #[cfg(windows)]
-fn watcher_relative<'a>(local: &'a Path, root: &Path) -> Option<&'a Path> {
+pub(crate) fn watcher_relative<'a>(local: &'a Path, root: &Path) -> Option<&'a Path> {
     use std::path::Prefix::{Disk, UNC, VerbatimDisk, VerbatimUNC};
     let mut path = local.components();
     let mut base = root.components();
@@ -736,13 +681,7 @@ fn parent_unix(path: &str) -> Option<String> {
     }
 }
 
-fn unix_path(path: &Path) -> io::Result<&str> {
-    path.to_str().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "remote filename is not UTF-8")
-    })
-}
-
-fn sftp_mkdir_all(sftp: &Sftp, path: &str) -> io::Result<()> {
+pub(crate) fn sftp_mkdir_all(sftp: &Sftp, path: &str) -> io::Result<()> {
     let mut acc = String::new();
     for part in path.split('/') {
         if part.is_empty() {
@@ -766,29 +705,12 @@ fn sftp_mkdir_all(sftp: &Sftp, path: &str) -> io::Result<()> {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("remote parent is not a real directory: {acc}"))),
             Err(error) if error.code() == ssh2::ErrorCode::SFTP(2) => {
-                sftp.mkdir(Path::new(&acc), 0o755).map_err(ssh_io)?;
+                sftp.mkdir(Path::new(&acc), 0o700).map_err(ssh_io)?;
             }
             Err(error) => return Err(ssh_io(error)),
         }
     }
     Ok(())
-}
-
-fn remove_remote_path(sftp: &Sftp, remote: &str, job: &Job) -> io::Result<()> {
-    job.check()?;
-    let path = Path::new(remote);
-    match sftp.lstat(path) {
-        Ok(stat) if stat.is_dir() => {
-            let entries = sftp.readdir(path).map_err(ssh_io)?;
-            for (child, _) in entries {
-                remove_remote_path(sftp, unix_path(&child)?, job)?;
-            }
-            sftp.rmdir(path).map_err(ssh_io)
-        }
-        Ok(_) => sftp.unlink(path).map_err(ssh_io),
-        Err(err) if err.code() == ssh2::ErrorCode::SFTP(2) => Ok(()),
-        Err(err) => Err(ssh_io(err)),
-    }
 }
 
 fn detect_shutdown_platform(mut exec: impl FnMut(&str) -> io::Result<String>) -> io::Result<&'static str> {
@@ -899,12 +821,30 @@ mod tests {
             map_local_to_remote(&root.join("name\\literal"), &root, "/backup").unwrap(),
             "/backup/name\\literal",
         );
-        assert_eq!(super::unix_path(Path::new("name\\literal")).unwrap(), "name\\literal");
         let invalid = root.join(std::ffi::OsStr::from_bytes(b"invalid\xff"));
         assert_eq!(
             map_local_to_remote(&invalid, &root, "/backup").unwrap_err().kind(),
             std::io::ErrorKind::InvalidInput,
         );
+    }
+
+    #[test]
+    fn transfer_metadata_keeps_owner_execute_without_copying_unsafe_bits() {
+        assert_eq!(super::private_mode(0o107755), 0o700);
+        assert_eq!(super::private_mode(0o100677), 0o600);
+        let epoch = std::time::UNIX_EPOCH;
+        let seconds = std::time::Duration::from_secs(u32::MAX as u64);
+        assert_eq!(super::sftp_time(epoch + seconds).unwrap(), seconds.as_secs());
+        assert!(super::sftp_time(epoch + seconds + std::time::Duration::from_secs(1)).is_err());
+        assert!(super::sftp_time(epoch - std::time::Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn staging_tokens_cannot_escape_the_transfer_directory() {
+        for value in ["../../file", "token/with/slash", "other\\name", ""] {
+            assert!(super::staging_name(value).is_err());
+        }
+        assert!(super::staging_name(&format!("{}.", "a".repeat(63))).is_err());
     }
 
     #[test]

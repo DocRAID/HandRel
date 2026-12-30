@@ -67,6 +67,10 @@ handrel pull --approve-initial <화면에_표시된_승인_값>
 ```
 
 삭제를 전혀 반영하지 않으려면 `[handoff]`에 `delete_policy = "none"`을 적습니다.
+
+해시 검증용 파일을 내려받지 않으려면 `[target]`에 `remote_hash = "required"`를 넣으세요. 상대 PC에는 HandRel이 필요 없지만 SSH 명령 실행은 가능해야 합니다. 기본값 `auto`는 원격 해시 명령을 사용할 수 없을 때 경고 후 파일을 읽습니다.
+
+중단 후 `handrel session inspect`로 남은 작업을 확인합니다. 원본을 수정했다면 `handrel session replan` 후 같은 방향으로 재실행하세요. `handrel session abort --yes`는 미완료 계획만 취소하며 이미 반영한 파일은 되돌리지 않습니다.
 중단 복구에 필요한 로컬 `.handrel` 상태 폴더와 전송용 `.handrel-transfer-*.tmp` 임시 파일은 작업 중 지우지 마세요.
 
 ### 1.3 연결을 기다리기
@@ -131,3 +135,27 @@ handrel sync --all
 
 - **Ctrl+C**로 감시를 멈춥니다.
 - 내 PC에서 지운 파일도 상대 PC에서 지울지는 설정의 `reflect_delete`로 정합니다. 삭제를 원하지 않으면 `false`로 둡니다.
+- 감시를 멈춘 뒤 `handrel sync --status`로 실패한 경로를 확인합니다. 원인을 해결한 다음 `handrel sync --retry-failed` 후 `handrel sync`를 실행합니다.
+
+## 3. 삭제한 파일 되찾기
+
+삭제를 반영한 파일은 기본적으로 받은 PC의 휴지통에 보관됩니다. `pull`에서 사라진 파일은 아래 명령의 `trash` 다음에 `--local`을 붙이세요.
+
+```sh
+handrel trash list
+handrel trash restore <목록의_ID>
+handrel trash clean --dry-run
+```
+
+복원은 받은 PC의 원래 경로에 파일을 돌려놓습니다. 같은 이름의 파일이 있으면 덮어쓰지 않습니다. `--dry-run`은 정책상 정리할 목록만 보여줍니다. 실제 정리는 `handrel trash clean`입니다.
+
+이틀 후에만 정리하려면 아래 설정을 사용합니다. 감시가 꺼져 있다면 이틀이 지난 뒤 **다음 실행 때** 점검합니다.
+
+```toml
+[retention]
+policy = "time"
+retention_time = "48h"
+heartbeat_interval = "5m"
+```
+
+공간이 부족할 때만 정리하려면 `on-demand`, 사용률이 90% 이상일 때 오래된 항목을 정리하려면 `threshold`를 사용합니다. 기본 `hybrid`는 48시간을 보장하고 평소에는 30일간 보존합니다. 로컬 백업 세대 정리는 별도 `[backup.retention]`을 설정한 경우만 실행합니다.
