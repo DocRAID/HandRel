@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "handrel-cli"
-version = "0.2.0"
+version = "0.3.0-test.1"
 dependencies = [
  "chrono",
  "clap",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "handrel-core"
-version = "0.2.0"
+version = "0.3.0-test.1"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "handrel-tui"
-version = "0.2.0"
+version = "0.3.0-test.1"
 dependencies = [
  "chrono",
  "crossterm",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "handrel-ui"
-version = "0.2.0"
+version = "0.3.0-test.1"
 dependencies = [
  "handrel-core",
 ]
